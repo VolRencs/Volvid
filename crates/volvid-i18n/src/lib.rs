@@ -66,6 +66,11 @@ define_strings! {
     dep_install: "Install", "Установить";
     dep_update: "Update", "Обновить";
     dep_refresh: "Refresh status", "Обновить статус";
+    installed_version: "Installed", "Установлено";
+    available_version: "Available", "Доступно";
+    up_to_date: "Up to date", "Актуально";
+    version_check_failed: "Version check failed", "Не удалось проверить версию";
+    already_up_to_date: "Already up to date", "Уже установлена актуальная версия";
     cookies: "Cookies", "Cookies";
     js_runtime: "JS runtime (challenges)", "JS runtime (челленджи)";
     environment: "Environment", "Окружение";
@@ -124,6 +129,8 @@ define_strings! {
     audio_tracks_title: "Audio tracks", "Аудиодорожки";
     subtitles_title: "Subtitles", "Субтитры";
     no_audio_tracks: "No alternate audio tracks.", "Дополнительных аудиодорожек нет.";
+    audio_tracks_separate: "Audio mode saves each selected language as a separate file; MP3 cannot hold multiple tracks.", "В аудиорежиме каждый выбранный язык сохраняется отдельным файлом; MP3 не поддерживает несколько дорожек.";
+    audio_tracks_missing: "Downloaded %d of %d requested audio tracks", "Загружено %d из %d аудиодорожек";
     no_subtitles: "No subtitles available.", "Субтитры недоступны.";
     auto_subtitle: "auto", "авто";
     workers: "Parallel workers", "Параллельные потоки";
@@ -159,7 +166,6 @@ define_strings! {
     remuxing: "Remuxing container", "Смена контейнера";
     embedding_subs: "Embedding subtitles", "Встраивание субтитров";
     fallback_format: "Trying fallback format #%d: %s", "Пробую запасной формат #%d: %s";
-    fallback_muxed: "YouTube CDN rejected the stream; using a muxed format", "YouTube CDN отклонил поток; использую muxed-формат";
     download_failed: "Download failed", "Загрузка не удалась";
     history_title: "History", "История";
     session_history: "Session history", "История сессии";
@@ -176,7 +182,7 @@ define_strings! {
     invalid_url: "Does not look like a YouTube URL", "Не похоже на YouTube-ссылку";
     empty_url: "URL cannot be empty", "Ссылка не может быть пустой";
     unsupported_url: "Unsupported YouTube URL", "Неподдерживаемая YouTube-ссылка";
-    missing_ytrust: "ytrust 1.3.0 or newer is required.", "Требуется ytrust 1.3.0 или новее.";
+    missing_ytrust: "ytrust 1.6.0 or newer is required.", "Требуется ytrust 1.6.0 или новее.";
     missing_ffmpeg: "ffmpeg is required for this mode.", "Для этого режима требуется ffmpeg.";
     err_botcheck: "YouTube asks to sign in to confirm you're not a bot. Try browser cookies.", "YouTube просит войти, чтобы подтвердить, что вы не бот. Попробуйте cookies браузера.";
     err_age_restricted: "This video is age-restricted. Browser cookies may help.", "Видео ограничено по возрасту. Могут помочь cookies браузера.";
@@ -185,7 +191,7 @@ define_strings! {
     err_cookies: "Could not read browser cookies. Check the selected browser profile.", "Не удалось прочитать cookies браузера. Проверьте выбранный профиль.";
     err_timeout: "YouTube did not respond in time. Try again.", "YouTube не ответил вовремя. Попробуйте ещё раз.";
     err_network: "Network error while contacting YouTube.", "Сетевая ошибка при обращении к YouTube.";
-    err_challenge: "Could not solve the YouTube JavaScript challenge. Install Node.js 20+.", "Не удалось решить JavaScript-челлендж YouTube. Установите Node.js 20+.";
+    err_challenge: "Could not solve the YouTube JavaScript challenge. Install Node.js 26+.", "Не удалось решить JavaScript-челлендж YouTube. Установите Node.js 26+.";
     invalid_fragment: "Invalid fragment format.", "Неверный формат фрагмента.";
     fragment_out_of_range: "Range must stay within the video duration.", "Диапазон должен укладываться в длительность видео.";
     fragment_duration_required: "Trimming is unavailable because the video duration is unknown.", "Обрезка недоступна: длительность видео неизвестна.";
@@ -296,10 +302,10 @@ pub fn update_error_text(message: &str, locale: Locale) -> String {
     let lower = message.to_ascii_lowercase();
     if lower.contains("read-only directory") {
         s.update_readonly.to_owned()
+    } else if lower.contains("does not include") || lower.contains("uploading") {
+        s.update_assets_missing.to_owned()
     } else if lower.contains("no build for") {
         s.update_unsupported.to_owned()
-    } else if lower.contains("does not include") || lower.contains("still uploading") {
-        s.update_assets_missing.to_owned()
     } else if lower.contains("sha256 mismatch")
         || lower.contains("wrong size")
         || lower.contains("not a windows executable")
@@ -354,6 +360,40 @@ pub fn format_bytes(n: i64, locale: Locale) -> String {
         format!("{} {}", n / 1024, if ru { "КБ" } else { "KB" })
     } else {
         format!("{n} {}", if ru { "Б" } else { "B" })
+    }
+}
+
+pub fn format_videos(count: usize, locale: Locale) -> String {
+    match locale {
+        Locale::En if count == 1 => "1 video".to_owned(),
+        Locale::En => format!("{count} videos"),
+        Locale::Ru => format!("{count} видео"),
+    }
+}
+
+pub fn format_job_items(count: usize, locale: Locale) -> String {
+    match locale {
+        Locale::En if count == 1 => "1 item".to_owned(),
+        Locale::En => format!("{count} items"),
+        Locale::Ru => format!("{count} {}", ru_file_word(count)),
+    }
+}
+
+pub fn format_failed_items(count: usize, locale: Locale) -> String {
+    match locale {
+        Locale::En if count == 1 => "1 failed".to_owned(),
+        Locale::En => format!("{count} failed"),
+        Locale::Ru => format!("{count} с ошибкой"),
+    }
+}
+
+fn ru_file_word(count: usize) -> &'static str {
+    if count % 10 == 1 && count % 100 != 11 {
+        "файл"
+    } else if (2..=4).contains(&(count % 10)) && !(12..=14).contains(&(count % 100)) {
+        "файла"
+    } else {
+        "файлов"
     }
 }
 
@@ -619,6 +659,17 @@ mod tests {
     }
 
     #[test]
+    fn formats_plural_counts() {
+        assert_eq!(format_videos(1, Locale::En), "1 video");
+        assert_eq!(format_videos(2, Locale::En), "2 videos");
+        assert_eq!(format_videos(2, Locale::Ru), "2 видео");
+        assert_eq!(format_job_items(1, Locale::Ru), "1 файл");
+        assert_eq!(format_job_items(3, Locale::Ru), "3 файла");
+        assert_eq!(format_job_items(11, Locale::Ru), "11 файлов");
+        assert_eq!(format_failed_items(1, Locale::En), "1 failed");
+    }
+
+    #[test]
     fn localizes_update_errors() {
         assert_eq!(
             update_error_text(
@@ -634,6 +685,13 @@ mod tests {
         assert_eq!(
             update_error_text("release 8.1.3 has no build for windows-x86_64", Locale::En),
             strings(Locale::En).update_unsupported
+        );
+        assert_eq!(
+            update_error_text(
+                "release 8.1.3 has no build for windows-x86_64 yet; it may still be uploading",
+                Locale::En
+            ),
+            strings(Locale::En).update_assets_missing
         );
         assert_eq!(
             update_error_text("error sending request for url", Locale::En),

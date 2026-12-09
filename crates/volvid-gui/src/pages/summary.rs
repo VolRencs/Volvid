@@ -126,7 +126,7 @@ pub fn summary(
                         )
                         .when(item.failed > 0, |this| {
                             this.child(theme::badge(
-                                s.failed_items.replace("%d", &item.failed.to_string()),
+                                volvid_i18n::format_failed_items(item.failed, locale),
                                 p.danger,
                                 p.card_hover,
                             ))
@@ -150,7 +150,7 @@ pub fn summary(
                         .child(theme::badge(mode, p.accent, p.card_hover))
                         .when(item.items > 1, |this| {
                             this.child(theme::muted(
-                                s.job_items.replace("%d", &item.items.to_string()),
+                                volvid_i18n::format_job_items(item.items, locale),
                                 &p,
                             ))
                         })

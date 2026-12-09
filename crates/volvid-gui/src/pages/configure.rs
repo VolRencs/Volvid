@@ -1,7 +1,7 @@
 use gpui::{Context, SharedString, Window, div, linear_gradient, prelude::*, px};
 use volvid_app::{FragmentMode, Route};
 use volvid_core::{DownloadMode, format_duration};
-use volvid_i18n::{format_bytes, fragment_error_text};
+use volvid_i18n::{format_bytes, format_videos, fragment_error_text};
 
 use super::components::{option_row, segment, track_chip};
 use crate::app::VolvidApp;
@@ -65,7 +65,7 @@ pub fn configure(
                         format!(
                             "{}  ·  {}",
                             format_duration(duration),
-                            s.videos_count.replace("%d", &selected_count.to_string())
+                            format_videos(selected_count, locale)
                         )
                     } else {
                         format!("{} {}", s.duration, format_duration(duration))
@@ -242,10 +242,11 @@ pub fn configure(
     let profile = app.controller.state.draft.profile(locale);
     let quality_label = profile.label.clone();
     let size = estimate_size(app);
+    let quality_ready = mode != DownloadMode::Video || !app.controller.state.quality_loading;
     let ready = app.controller.state.deps.ytrust.available
         && !app.controller.state.deps_checking
         && !app.controller.state.probe_loading
-        && !app.controller.state.quality_loading;
+        && quality_ready;
     let mut download = theme::primary_button("configure-download", s.download_button, &p);
     download = if ready {
         download.on_click(cx.listener(|this, _, _, cx| {
@@ -329,10 +330,7 @@ pub fn configure(
                 }),
         );
     if is_playlist {
-        summary = summary.child(theme::muted(
-            s.videos_count.replace("%d", &selected_count.to_string()),
-            &p,
-        ));
+        summary = summary.child(theme::muted(format_videos(selected_count, locale), &p));
     }
     summary = summary.child(div().w_full().child(download));
     if !app.controller.state.deps.ytrust.available {
@@ -407,6 +405,9 @@ fn advanced_tracks(
             );
         }
         card = card.child(chips);
+    }
+    if !show_subs && selected_audio.len() > 1 {
+        card = card.child(theme::muted(s.audio_tracks_separate, p));
     }
     if show_subs && !subs.is_empty() {
         card = card.child(theme::section_title(s.subtitles_title, p));
@@ -566,17 +567,11 @@ fn estimate_size(app: &VolvidApp) -> i64 {
     if app.controller.state.draft.mode != DownloadMode::Video {
         return 0;
     }
-    let size = app
-        .controller
+    app.controller
         .state
         .draft
         .quality
         .as_ref()
         .map(|quality| quality.size_bytes)
-        .unwrap_or(0);
-    if app.controller.state.is_playlist_mode() {
-        size.saturating_mul(app.controller.state.selected_entries.len().max(1) as i64)
-    } else {
-        size
-    }
+        .unwrap_or(0)
 }

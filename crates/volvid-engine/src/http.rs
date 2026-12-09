@@ -43,16 +43,21 @@ pub async fn read_body(
     Ok(bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn download_file(
     client: &reqwest::Client,
     url: &str,
     destination: &Path,
+    max_bytes: u64,
     locale: Locale,
     progress: Option<&mpsc::UnboundedSender<FileProgress>>,
     cancel: Option<CancellationToken>,
 ) -> Result<PathBuf> {
     let response = get_ok(client, url).await?;
     let total = response.content_length().unwrap_or(0) as i64;
+    if total > 0 && total as u64 > max_bytes {
+        bail!("download is larger than the {} byte limit", max_bytes);
+    }
     let mut stream = response.bytes_stream();
     let dir = destination.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -83,8 +88,12 @@ pub async fn download_file(
             break;
         };
         let chunk = chunk.context("read download stream")?;
-        file.write_all(&chunk).await?;
         done += chunk.len() as i64;
+        if done as u64 > max_bytes {
+            drop(file);
+            bail!("download is larger than the {} byte limit", max_bytes);
+        }
+        file.write_all(&chunk).await?;
         if last_emit.elapsed() >= Duration::from_millis(100) {
             let pct = if total > 0 {
                 done as f64 / total as f64 * 100.0
@@ -149,12 +158,15 @@ async fn get_ok(client: &reqwest::Client, url: &str) -> Result<reqwest::Response
     Ok(response)
 }
 
-pub async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String> {
-    Ok(get_ok(client, url).await?.text().await?)
-}
-
-pub async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<serde_json::Value> {
-    Ok(get_ok(client, url).await?.json().await?)
+/// Fetches a text response while enforcing a byte limit.
+pub async fn fetch_text_limited(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<String> {
+    let response = get_ok(client, url).await?;
+    let bytes = read_body(response, max_bytes, None, "response is too large").await?;
+    String::from_utf8(bytes).context("response is not UTF-8")
 }
 
 /// Fetches JSON without allowing an unbounded response body.

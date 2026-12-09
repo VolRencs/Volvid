@@ -34,6 +34,7 @@ fn overlay(content: impl IntoElement) -> AnyElement {
         .items_center()
         .justify_center()
         .bg(gpui::black().opacity(0.62))
+        .occlude()
         .child(content)
         .into_any_element()
 }

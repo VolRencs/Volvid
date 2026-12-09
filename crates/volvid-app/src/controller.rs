@@ -5,7 +5,7 @@ use volvid_core::{
     DownloadMode, DownloadRequest, ParsedTarget, TargetError, TargetKind, parse_target,
 };
 use volvid_engine::{AppPaths, Theme, youtube_preview_url};
-use volvid_i18n::{default_quality, fragment_error_text};
+use volvid_i18n::{default_quality, engine_error_text, fragment_error_text};
 
 use crate::backend::Backend;
 use crate::history::{load_history, save_history};
@@ -59,6 +59,7 @@ impl Controller {
                 AppEvent::InstallFinished { result, .. } if result.is_ok() => {
                     refresh_deps = true;
                 }
+
                 AppEvent::DownloadFinished { .. } => save_history = true,
                 AppEvent::FolderPicked(Ok(Some(_))) => save_config = true,
                 _ => {}
@@ -66,7 +67,7 @@ impl Controller {
             self.state.apply(event);
         }
         if refresh_deps {
-            self.backend.refresh_deps();
+            self.backend.refresh_deps(false);
         }
         if save_history {
             self.backend.save_history_async(self.state.history.clone());
@@ -356,7 +357,10 @@ impl Controller {
             locale: self.state.locale,
         };
         if let Err(err) = volvid_engine::download::validate_request(&request, &self.state.deps) {
-            self.state.toast(err.to_string(), ToastKind::Error);
+            self.state.toast(
+                engine_error_text(&err.to_string(), self.state.locale),
+                ToastKind::Error,
+            );
             return;
         }
 
@@ -431,6 +435,16 @@ impl Controller {
         let job_id = self.next_job;
         self.next_job += 1;
         let preview_url = Self::job_preview_url(&request);
+        let output_dir = if is_playlist {
+            let playlist_title = request
+                .playlist_info
+                .as_ref()
+                .map(|info| info.title.as_str())
+                .unwrap_or("playlist");
+            PathBuf::from(&request.output_dir).join(volvid_core::sanitize_dirname(playlist_title))
+        } else {
+            PathBuf::from(&request.output_dir)
+        };
         let slots = if is_playlist {
             (0..workers).map(|_| SlotView::default()).collect()
         } else {
@@ -440,7 +454,7 @@ impl Controller {
             id: job_id,
             title,
             url,
-            output_dir: PathBuf::from(&request.output_dir),
+            output_dir,
             mode: request.profile.mode,
             detail,
             request: Some(request),
@@ -471,7 +485,17 @@ impl Controller {
     fn pump_queue(&mut self) {
         let limit = self.state.config.max_parallel_batches.clamp(1, 3);
         loop {
-            let running = self.state.active_jobs();
+            // A cancelled/paused job may still be running its cleanup in the
+            // backend. Count it as running so a new job cannot race with the
+            // old one and lose or delete freshly created artifacts.
+            let running = self
+                .state
+                .jobs
+                .iter()
+                .filter(|job| {
+                    job.status == JobStatus::Active || self.backend.is_job_running(job.id)
+                })
+                .count();
             if running >= limit {
                 break;
             }
@@ -525,6 +549,11 @@ impl Controller {
             job.error = None;
             job.recorded = false;
             job.pending_resume = false;
+            job.done = 0;
+            job.failed = 0;
+            job.slots
+                .iter_mut()
+                .for_each(|slot| *slot = SlotView::default());
             self.pump_queue();
         }
     }
@@ -558,6 +587,13 @@ impl Controller {
             } else {
                 job.status = JobStatus::Queued;
                 job.pending_resume = false;
+                job.done = 0;
+                job.failed = 0;
+                job.error = None;
+                job.recorded = false;
+                job.slots
+                    .iter_mut()
+                    .for_each(|slot| *slot = SlotView::default());
                 queued = true;
             }
         }
@@ -598,14 +634,23 @@ impl Controller {
             .jobs
             .iter()
             .find(|job| job.id == job_id)
-            .is_some_and(|job| !matches!(job.status, JobStatus::Active));
+            .is_some_and(|job| {
+                !matches!(job.status, JobStatus::Active)
+                    && !self.backend.is_job_running(job_id)
+                    && (job.recorded
+                        || !matches!(job.status, JobStatus::Completed | JobStatus::Failed))
+            });
         if removable {
             self.state.jobs.retain(|job| job.id != job_id);
         }
     }
 
     pub fn clear_finished_jobs(&mut self) {
-        self.state.jobs.retain(|job| job.status.is_pending());
+        // `recorded` is set only after the terminal backend event has written
+        // the history entry. Removing earlier would lose it.
+        self.state.jobs.retain(|job| {
+            job.status.is_pending() || job.status == JobStatus::Cancelled || !job.recorded
+        });
     }
 
     pub fn cancel_job(&mut self, job_id: u64) {
@@ -628,6 +673,9 @@ impl Controller {
             job.status = JobStatus::Cancelled;
             job.error = None;
             job.pending_resume = false;
+            if job.started {
+                job.elapsed = job.started_at.elapsed();
+            }
         }
         self.pump_queue();
     }
@@ -646,7 +694,23 @@ impl Controller {
         if self.state.installing_dep.is_some() {
             return;
         }
+        let runtime_unusable =
+            key == "node" && self.state.deps.runtime.status != volvid_core::STATUS_ACTIVE;
+        if !runtime_unusable
+            && self
+                .state
+                .deps
+                .dependencies()
+                .into_iter()
+                .find(|dep| dep.key == key)
+                .is_some_and(|dep| dep.up_to_date())
+        {
+            self.state
+                .toast(self.state.s().already_up_to_date, ToastKind::Info);
+            return;
+        }
         self.state.installing_dep = Some(key.to_owned());
+        self.state.deps_progress = None;
         self.backend
             .install_dependency(key.to_owned(), self.state.locale);
     }
@@ -681,10 +745,9 @@ impl Controller {
     }
 
     pub fn postpone_restart(&mut self) {
-        // Keep the restart pending but move it out of the way; the modal can be
-        // reopened from the sidebar badge or Settings.
-        self.state.restart_at =
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(5 * 60));
+        // Dismissing the prompt must not schedule an invisible restart. The
+        // update stays pending until the user opens the modal again.
+        self.state.restart_at = None;
         self.state.update_modal = false;
     }
 
@@ -698,7 +761,7 @@ impl Controller {
 
     pub fn refresh_deps(&mut self) {
         self.state.deps_checking = true;
-        self.backend.refresh_deps();
+        self.backend.refresh_deps(true);
     }
 
     pub fn set_locale(&mut self, locale: volvid_core::Locale) {

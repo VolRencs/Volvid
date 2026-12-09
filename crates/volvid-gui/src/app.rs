@@ -106,7 +106,7 @@ impl VolvidApp {
                 if weak
                     .update(cx, |this, cx| {
                         let changed = this.controller.poll();
-                        this.sync_all_inputs(cx);
+                        let inputs_changed = this.sync_all_inputs(cx);
                         let toast_expired = this
                             .controller
                             .state
@@ -134,7 +134,7 @@ impl VolvidApp {
                                 .restart_at
                                 .is_some_and(|at| std::time::Instant::now() >= at);
                         this.sync_images();
-                        if changed || toast_expired || animating || restart_due {
+                        if changed || inputs_changed || toast_expired || animating || restart_due {
                             cx.notify();
                         }
                     })
@@ -189,7 +189,11 @@ impl VolvidApp {
 
     fn maybe_restart(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let state = &mut self.controller.state;
-        if !state.restart_pending || state.restarting || state.pending_jobs() > 0 {
+        if !state.restart_pending
+            || state.restarting
+            || state.pending_jobs() > 0
+            || !state.update_modal
+        {
             return;
         }
         let now = std::time::Instant::now();
@@ -324,14 +328,15 @@ impl VolvidApp {
         self.fragment_end_input.clone().into_any_element()
     }
 
-    fn sync_all_inputs(&mut self, cx: &mut Context<Self>) {
-        self.sync_url(cx);
-        self.sync_search(cx);
-        self.sync_filter(cx);
-        self.sync_range(cx);
-        self.sync_fragment_start(cx);
-        self.sync_fragment_end(cx);
+    fn sync_all_inputs(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = self.sync_url(cx);
+        changed |= self.sync_search(cx);
+        changed |= self.sync_filter(cx);
+        changed |= self.sync_range(cx);
+        changed |= self.sync_fragment_start(cx);
+        changed |= self.sync_fragment_end(cx);
         self.sync_placeholders(cx);
+        changed
     }
 
     fn sync_placeholders(&mut self, cx: &mut Context<Self>) {
@@ -354,66 +359,66 @@ impl VolvidApp {
         });
     }
 
-    pub(crate) fn sync_url(&mut self, cx: &mut Context<Self>) {
-        let before = self.url_cache.clone();
-        sync_field(
+    pub(crate) fn sync_url(&mut self, cx: &mut Context<Self>) -> bool {
+        let changed = sync_field(
             &self.url_input,
             &mut self.url_cache,
             &mut self.controller.state.url,
             cx,
         );
-        if self.url_cache != before {
+        if changed {
             self.controller.state.url_error = None;
         }
+        changed
     }
 
-    pub(crate) fn sync_search(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_search(&mut self, cx: &mut Context<Self>) -> bool {
         sync_field(
             &self.search_input,
             &mut self.search_cache,
             &mut self.controller.state.search_query,
             cx,
-        );
+        )
     }
 
-    pub(crate) fn sync_filter(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_filter(&mut self, cx: &mut Context<Self>) -> bool {
         sync_field(
             &self.filter_input,
             &mut self.filter_cache,
             &mut self.controller.state.playlist_filter,
             cx,
-        );
+        )
     }
 
-    pub(crate) fn sync_range(&mut self, cx: &mut Context<Self>) {
-        let before = self.range_cache.clone();
-        sync_field(
+    pub(crate) fn sync_range(&mut self, cx: &mut Context<Self>) -> bool {
+        let changed = sync_field(
             &self.range_input,
             &mut self.range_cache,
             &mut self.controller.state.range_input,
             cx,
         );
-        if self.range_cache != before {
+        if changed {
             self.controller.state.range_error = None;
         }
+        changed
     }
 
-    pub(crate) fn sync_fragment_start(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_fragment_start(&mut self, cx: &mut Context<Self>) -> bool {
         sync_field(
             &self.fragment_start_input,
             &mut self.fragment_start_cache,
             &mut self.controller.state.draft.custom_start,
             cx,
-        );
+        )
     }
 
-    pub(crate) fn sync_fragment_end(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_fragment_end(&mut self, cx: &mut Context<Self>) -> bool {
         sync_field(
             &self.fragment_end_input,
             &mut self.fragment_end_cache,
             &mut self.controller.state.draft.custom_end,
             cx,
-        );
+        )
     }
 
     pub(crate) fn paste_url(&mut self, cx: &mut Context<Self>) {
@@ -437,7 +442,14 @@ impl VolvidApp {
         let search_focused = self.search_input.read(cx).handle().is_focused(window);
         let filter_focused = self.filter_input.read(cx).handle().is_focused(window);
         let range_focused = self.range_input.read(cx).handle().is_focused(window);
-        let text_focused = url_focused || search_focused || filter_focused || range_focused;
+        let fragment_focused = self
+            .fragment_start_input
+            .read(cx)
+            .handle()
+            .is_focused(window)
+            || self.fragment_end_input.read(cx).handle().is_focused(window);
+        let text_focused =
+            url_focused || search_focused || filter_focused || range_focused || fragment_focused;
         let modal_open = self.controller.state.search_modal
             || self.controller.state.update_modal
             || self.controller.state.mixed_choice.is_some();
@@ -786,13 +798,20 @@ impl Render for VolvidApp {
         {
             window.focus(&self.root_focus);
         }
-        let blocking_modal =
-            self.controller.state.update_modal || self.controller.state.mixed_choice.is_some();
+        let blocking_modal = self.controller.state.search_modal
+            || self.controller.state.update_modal
+            || self.controller.state.mixed_choice.is_some();
         if blocking_modal
             && (self.url_input.read(cx).handle().is_focused(window)
                 || self.search_input.read(cx).handle().is_focused(window)
                 || self.filter_input.read(cx).handle().is_focused(window)
-                || self.range_input.read(cx).handle().is_focused(window))
+                || self.range_input.read(cx).handle().is_focused(window)
+                || self
+                    .fragment_start_input
+                    .read(cx)
+                    .handle()
+                    .is_focused(window)
+                || self.fragment_end_input.read(cx).handle().is_focused(window))
         {
             window.focus(&self.root_focus);
         }
@@ -837,15 +856,19 @@ fn sync_field(
     cache: &mut String,
     desired: &mut String,
     cx: &mut Context<VolvidApp>,
-) {
+) -> bool {
     let current = input.read(cx).text().to_owned();
     if current != *cache {
         *desired = current.clone();
         *cache = current;
+        true
     } else if *desired != *cache {
         let value = desired.clone();
         input.update(cx, |input, cx| input.set_text(value, cx));
         *cache = desired.clone();
+        true
+    } else {
+        false
     }
 }
 

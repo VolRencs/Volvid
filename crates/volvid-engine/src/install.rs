@@ -9,16 +9,24 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use volvid_core::{FileProgress, Locale};
 
-use crate::deps::{YTRUST_MAX_MAJOR, YTRUST_MIN_VERSION, probe_version, ytrust_version_supported};
+use crate::deps::{
+    MIN_NODE_MAJOR, YTRUST_MAX_MAJOR, YTRUST_MIN_VERSION, node_major, probe_version,
+    ytrust_version_supported,
+};
 use crate::hash::verify_sha256;
-use crate::http::{download_file, fetch_json, fetch_text};
+use crate::http::{download_file, fetch_json_limited, fetch_text_limited};
 use crate::paths::{AppPaths, binary_name, replace_file};
 
-const YTRUST_RELEASES: &str = "https://api.github.com/repos/VolRencs/ytrust/releases/latest";
+pub(crate) const YTRUST_RELEASES: &str =
+    "https://api.github.com/repos/VolRencs/ytrust/releases/latest";
 const YTRUST_RELEASE_TAG_BASE: &str = "https://api.github.com/repos/VolRencs/ytrust/releases/tags";
-const NODE_BASE: &str = "https://nodejs.org/download/release/latest/";
-const FFMPEG_WIN: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
-const FFMPEG_LINUX: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz";
+pub(crate) const NODE_BASE: &str = "https://nodejs.org/download/release/latest/";
+pub(crate) const FFMPEG_RELEASES: &str =
+    "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest";
+pub(crate) const FFMPEG_META_FILE: &str = "ffmpeg.json";
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 pub async fn install_dependency(
     paths: &AppPaths,
@@ -62,25 +70,31 @@ async fn install_ytrust(
 
     let (asset_name, asset_url) = release_asset(&release, platform.ytrust_suffix)?;
     let (_, checksums_url) = release_asset(&release, "SHA256SUMS")?;
-    let manifest = fetch_text(client, checksums_url).await?;
+    let manifest =
+        crate::http::fetch_text_limited(client, checksums_url, MAX_MANIFEST_BYTES).await?;
     let checksum = checksum_from_manifest(&manifest, asset_name)?;
 
     let staging = tempfile::tempdir_in(&paths.deps_dir)?;
-    let archive = staging.path().join(asset_name);
+    let archive_name = safe_asset_name(asset_name)?;
+    let archive = staging.path().join(archive_name);
     download_file(
         client,
         asset_url,
         &archive,
+        MAX_ARCHIVE_BYTES,
         locale,
         Some(&progress),
         cancel.clone(),
     )
     .await?;
-    verify_sha256(&archive, &checksum)?;
 
     let staged = staging.path().join(binary_name("ytrust"));
-    extract_binaries(&archive, &[(binary_name("ytrust"), staged.clone())])?;
-    make_executable(&staged)?;
+    prepare_binaries(
+        archive.clone(),
+        checksum,
+        vec![(binary_name("ytrust"), staged.clone())],
+    )
+    .await?;
     let installed = probe_version(&staged.to_string_lossy(), &["--version"], cancel).await;
     if installed.is_empty() {
         bail!("downloaded ytrust does not run");
@@ -105,7 +119,7 @@ fn release_version(release: &Value) -> Result<Version> {
 /// Prefer the latest release, but fall back to the minimum supported tag when
 /// GitHub's "latest" pointer lags behind a fresh release.
 async fn fetch_ytrust_release(client: &reqwest::Client) -> Result<Value> {
-    let latest = fetch_json(client, YTRUST_RELEASES)
+    let latest = fetch_json_limited(client, YTRUST_RELEASES, MAX_MANIFEST_BYTES)
         .await
         .context("fetch ytrust release metadata")?;
     let latest_version = release_version(&latest)?;
@@ -115,7 +129,7 @@ async fn fetch_ytrust_release(client: &reqwest::Client) -> Result<Value> {
 
     let tag = format!("v{YTRUST_MIN_VERSION}");
     let url = format!("{YTRUST_RELEASE_TAG_BASE}/{tag}");
-    fetch_json(client, &url)
+    fetch_json_limited(client, &url, MAX_MANIFEST_BYTES)
         .await
         .with_context(|| format!("fetch ytrust {tag} release metadata"))
 }
@@ -148,44 +162,51 @@ async fn install_ffmpeg(
     cancel: Option<CancellationToken>,
     progress: mpsc::UnboundedSender<FileProgress>,
 ) -> Result<()> {
-    let platform = platform_info()?;
+    let _platform = platform_info()?;
+    let latest = crate::versions::latest_ffmpeg(client).await?;
+    if latest.url.trim().is_empty() {
+        bail!("FFmpeg release has no download URL");
+    }
     std::fs::create_dir_all(&paths.deps_dir)?;
     let staging = tempfile::tempdir_in(&paths.deps_dir)?;
-    let archive_name = platform
-        .ffmpeg_url
+    let archive_name = latest
+        .url
         .rsplit('/')
         .next()
+        .filter(|name| !name.is_empty())
         .unwrap_or("ffmpeg-archive");
     let archive = staging.path().join(archive_name);
     download_file(
         client,
-        platform.ffmpeg_url,
+        &latest.url,
         &archive,
+        MAX_ARCHIVE_BYTES,
         locale,
         Some(&progress),
         cancel.clone(),
     )
     .await?;
-    if let Ok(expected) = std::env::var("VOLVID_FFMPEG_SHA256")
-        && !expected.trim().is_empty()
-    {
-        verify_sha256(&archive, expected.trim())?;
+    let expected = std::env::var("VOLVID_FFMPEG_SHA256")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| latest.checksum.clone());
+    if expected.is_empty() {
+        bail!("FFmpeg checksum is unavailable; refusing to install an unverified archive");
     }
     let ffmpeg = staging.path().join(binary_name("ffmpeg"));
     let ffprobe = staging.path().join(binary_name("ffprobe"));
-    extract_binaries(
-        &archive,
-        &[
+    prepare_binaries(
+        archive.clone(),
+        expected,
+        vec![
             (binary_name("ffmpeg"), ffmpeg.clone()),
             (binary_name("ffprobe"), ffprobe.clone()),
         ],
-    )?;
-    make_executable(&ffmpeg)?;
-    make_executable(&ffprobe)?;
-    if probe_version(&ffmpeg.to_string_lossy(), &["-version"], cancel.clone())
-        .await
-        .is_empty()
-    {
+    )
+    .await?;
+    let version = probe_version(&ffmpeg.to_string_lossy(), &["-version"], cancel.clone()).await;
+    if version.is_empty() {
         bail!("downloaded ffmpeg does not run");
     }
     if probe_version(&ffprobe.to_string_lossy(), &["-version"], cancel)
@@ -196,6 +217,15 @@ async fn install_ffmpeg(
     }
     replace_file(&ffmpeg, &paths.ffmpeg_bin())?;
     replace_file(&ffprobe, &paths.ffprobe_bin())?;
+    if let Err(err) = crate::versions::write_ffmpeg_meta(
+        paths,
+        &crate::versions::FfmpegMeta {
+            version,
+            build: latest.build,
+        },
+    ) {
+        tracing::warn!(%err, "could not record the installed FFmpeg build");
+    }
     Ok(())
 }
 
@@ -207,7 +237,12 @@ async fn install_node(
     progress: mpsc::UnboundedSender<FileProgress>,
 ) -> Result<()> {
     let platform = platform_info()?;
-    let manifest = fetch_text(client, &format!("{NODE_BASE}SHASUMS256.txt")).await?;
+    let manifest = fetch_text_limited(
+        client,
+        &format!("{NODE_BASE}SHASUMS256.txt"),
+        MAX_MANIFEST_BYTES,
+    )
+    .await?;
     let (asset, checksum) = asset_from_manifest(&manifest, platform.node_suffix)?;
     std::fs::create_dir_all(&paths.deps_dir)?;
     let staging = tempfile::tempdir_in(&paths.deps_dir)?;
@@ -216,20 +251,25 @@ async fn install_node(
         client,
         &format!("{NODE_BASE}{asset}"),
         &archive,
+        MAX_ARCHIVE_BYTES,
         locale,
         Some(&progress),
         cancel.clone(),
     )
     .await?;
-    verify_sha256(&archive, &checksum)?;
     let node = staging.path().join(binary_name("node"));
-    extract_binaries(&archive, &[(binary_name("node"), node.clone())])?;
-    make_executable(&node)?;
-    if probe_version(&node.to_string_lossy(), &["--version"], cancel)
-        .await
-        .is_empty()
-    {
+    prepare_binaries(
+        archive.clone(),
+        checksum,
+        vec![(binary_name("node"), node.clone())],
+    )
+    .await?;
+    let version = probe_version(&node.to_string_lossy(), &["--version"], cancel).await;
+    if version.is_empty() {
         bail!("downloaded node does not run");
+    }
+    if node_major(&version).is_none_or(|major| major < MIN_NODE_MAJOR) {
+        bail!("downloaded node {version} is older than {MIN_NODE_MAJOR}");
     }
     replace_file(&node, &paths.node_bin())?;
     Ok(())
@@ -244,6 +284,20 @@ fn make_executable(path: &Path) -> Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+fn safe_asset_name(name: &str) -> Result<&str> {
+    let path = Path::new(name);
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || path.is_absolute()
+        || path.components().count() != 1
+        || path.file_name().and_then(|value| value.to_str()) != Some(name)
+    {
+        bail!("invalid release asset name: {name}");
+    }
+    Ok(name)
 }
 
 fn checksum_from_manifest(manifest: &str, asset: &str) -> Result<String> {
@@ -277,6 +331,23 @@ fn asset_from_manifest(manifest: &str, suffix: &str) -> Result<(String, String)>
     bail!("asset with suffix {suffix} not found in manifest")
 }
 
+async fn prepare_binaries(
+    archive: PathBuf,
+    expected_sha256: String,
+    targets: Vec<(String, PathBuf)>,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        verify_sha256(&archive, &expected_sha256)?;
+        extract_binaries(&archive, &targets)?;
+        for (_, target) in &targets {
+            make_executable(target)?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
 fn extract_binaries(archive: &Path, targets: &[(String, PathBuf)]) -> Result<()> {
     let lower = archive.to_string_lossy().to_ascii_lowercase();
     if lower.ends_with(".zip") {
@@ -291,8 +362,13 @@ fn extract_binaries(archive: &Path, targets: &[(String, PathBuf)]) -> Result<()>
 fn extract_zip(archive: &Path, targets: &[(String, PathBuf)]) -> Result<()> {
     let file = File::open(archive)?;
     let mut zip = zip::ZipArchive::new(file)?;
+    let mut total = 0u64;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
+        total = total.saturating_add(entry.size());
+        if total > MAX_EXTRACTED_BYTES {
+            bail!("archive expands beyond the {MAX_EXTRACTED_BYTES} byte limit");
+        }
         let entry_name = entry.name()?.into_owned();
         let Some(name) = Path::new(&entry_name)
             .file_name()
@@ -331,8 +407,13 @@ fn extract_tar_gz(archive: &Path, targets: &[(String, PathBuf)]) -> Result<()> {
 fn extract_tar<R: Read>(reader: R, targets: &[(String, PathBuf)]) -> Result<()> {
     let mut tar = tar::Archive::new(reader);
     let mut found = vec![false; targets.len()];
+    let mut total = 0u64;
     for entry in tar.entries()? {
         let mut entry = entry?;
+        total = total.saturating_add(entry.header().size().unwrap_or(0));
+        if total > MAX_EXTRACTED_BYTES {
+            bail!("archive expands beyond the {MAX_EXTRACTED_BYTES} byte limit");
+        }
         let path = entry.path()?.to_path_buf();
         let Some(name) = path
             .file_name()
@@ -363,23 +444,23 @@ fn extract_tar<R: Read>(reader: R, targets: &[(String, PathBuf)]) -> Result<()> 
     Ok(())
 }
 
-struct PlatformInfo {
-    ytrust_suffix: &'static str,
-    ffmpeg_url: &'static str,
-    node_suffix: &'static str,
+pub(crate) struct PlatformInfo {
+    pub ytrust_suffix: &'static str,
+    pub ffmpeg_asset_suffix: &'static str,
+    pub node_suffix: &'static str,
 }
 
-fn platform_info() -> Result<PlatformInfo> {
+pub(crate) fn platform_info() -> Result<PlatformInfo> {
     if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Ok(PlatformInfo {
             ytrust_suffix: "-x86_64-pc-windows-msvc.zip",
-            ffmpeg_url: FFMPEG_WIN,
+            ffmpeg_asset_suffix: "win64-gpl.zip",
             node_suffix: "-win-x64.zip",
         })
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Ok(PlatformInfo {
             ytrust_suffix: "-x86_64-unknown-linux-gnu.tar.gz",
-            ffmpeg_url: FFMPEG_LINUX,
+            ffmpeg_asset_suffix: "linux64-gpl.tar.xz",
             node_suffix: "-linux-x64.tar.gz",
         })
     } else {
@@ -424,10 +505,10 @@ mod tests {
 
     #[test]
     fn parses_ytrust_release_versions() {
-        let release: Value = serde_json::from_str(r#"{"tag_name":"v1.3.0"}"#).unwrap();
+        let release: Value = serde_json::from_str(r#"{"tag_name":"v1.6.0"}"#).unwrap();
         assert_eq!(
             release_version(&release).unwrap(),
-            Version::parse("1.3.0").unwrap()
+            Version::parse("1.6.0").unwrap()
         );
         let release: Value = serde_json::from_str(r#"{"tag_name":"2.0.0"}"#).unwrap();
         assert_eq!(
@@ -439,10 +520,11 @@ mod tests {
     #[test]
     fn accepts_only_supported_ytrust_releases() {
         assert!(!ytrust_version_supported("1.0.0"));
-        assert!(!ytrust_version_supported("1.1.2"));
         assert!(!ytrust_version_supported("1.2.3"));
-        assert!(ytrust_version_supported("1.3.0"));
-        assert!(ytrust_version_supported("1.3.4"));
+        assert!(!ytrust_version_supported("1.3.4"));
+        assert!(!ytrust_version_supported("1.5.1"));
+        assert!(ytrust_version_supported("1.6.0"));
+        assert!(ytrust_version_supported("1.6.1"));
         assert!(!ytrust_version_supported("0.4.3"));
         assert!(!ytrust_version_supported("2.0.0"));
     }

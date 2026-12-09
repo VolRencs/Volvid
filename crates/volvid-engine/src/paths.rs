@@ -115,27 +115,41 @@ pub fn binary_name(base: &str) -> String {
     }
 }
 
-/// Replaces `destination` with `source`, keeping a temporary backup for
-/// rollback if the final rename fails.
+/// Replaces `destination` with `source`.
+///
+/// On Unix `rename` replaces the destination atomically. Windows cannot
+/// replace an existing file with `rename`, so it uses a backup and restores
+/// it if the final rename fails.
 pub fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let backup = destination.with_extension("bak-volvid");
-    if destination.exists() {
-        let _ = std::fs::remove_file(&backup);
-        std::fs::rename(destination, &backup)?;
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(source, destination)
     }
-    match std::fs::rename(source, destination) {
-        Ok(()) => {
+    #[cfg(windows)]
+    {
+        let backup = destination.with_extension("bak-volvid");
+        if destination.exists() {
             let _ = std::fs::remove_file(&backup);
-            Ok(())
+            std::fs::rename(destination, &backup)?;
         }
-        Err(err) => {
-            if backup.exists() {
-                let _ = std::fs::rename(&backup, destination);
+        match std::fs::rename(source, destination) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&backup);
+                Ok(())
             }
-            Err(err)
+            Err(err) => {
+                if backup.exists()
+                    && let Err(restore) = std::fs::rename(&backup, destination)
+                {
+                    return Err(std::io::Error::other(format!(
+                        "{err}; restoring the previous file also failed: {restore}"
+                    )));
+                }
+                Err(err)
+            }
         }
     }
 }

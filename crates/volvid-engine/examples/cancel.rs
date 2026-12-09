@@ -63,6 +63,22 @@ async fn main() -> Result<()> {
     if elapsed > Duration::from_secs(15) {
         bail!("cancellation took too long: {elapsed:?}");
     }
+    let leftovers: Vec<String> = std::fs::read_dir(OUT)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            name.starts_with('.')
+                || lower.ends_with(".part")
+                || lower.contains(".part.state")
+                || lower.contains(".part.orphan-")
+        })
+        .collect();
+    if !leftovers.is_empty() {
+        bail!("cancelled download left artifacts: {leftovers:?}");
+    }
     #[cfg(unix)]
     {
         let output = std::process::Command::new("pgrep")

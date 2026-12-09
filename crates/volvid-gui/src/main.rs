@@ -256,5 +256,12 @@ fn main() {
             )
             .expect("failed to open Volvid window");
             cx.activate(true);
+            // Tell the previous process that the updated binary initialized
+            // successfully and can be kept.
+            if let Ok(path) = std::env::var("VOLVID_UPDATE_READY_FILE")
+                && !path.trim().is_empty()
+            {
+                let _ = std::fs::write(path, b"ready");
+            }
         });
 }

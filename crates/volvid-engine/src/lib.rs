@@ -14,6 +14,7 @@ pub mod platform;
 pub mod process;
 pub mod thumbnail;
 pub mod update;
+pub mod versions;
 pub mod ytrust;
 
 use std::collections::{HashMap, HashSet};
@@ -36,8 +37,9 @@ use thumbnail::fetch_preview;
 pub use thumbnail::{PreviewImage, youtube_preview_url};
 
 use crate::deps::{detect_deps, enrich_deps};
-use crate::download::run_download;
+use crate::download::{cleanup_stale_download_artifacts, run_download};
 use crate::ffmpeg::detect_video_encoders;
+use crate::versions::{apply_latest_versions, fetch_latest_versions};
 use crate::ytrust::{
     fetch_playlist, probe_media, quality_choices_from_probe, resolve_quality_choices,
     search_youtube,
@@ -47,6 +49,7 @@ const PROBE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const THUMBNAIL_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const DEPS_CACHE_TTL: Duration = Duration::from_secs(60);
 const RUNTIME_DEPS_TTL: Duration = Duration::from_secs(5 * 60);
+const LATEST_VERSIONS_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_PROBE_CACHE: usize = 64;
 const MAX_THUMBNAIL_CACHE: usize = 32;
 
@@ -57,6 +60,7 @@ pub struct Engine {
     deps_cache: RwLock<Option<(Instant, CheckDepsResult)>>,
     runtime_deps_cache: RwLock<Option<(Instant, CheckDepsResult)>>,
     runtime_deps_lock: Mutex<()>,
+    latest_cache: Mutex<Option<(Instant, versions::LatestVersions)>>,
     probe_cache: Mutex<HashMap<String, (Instant, MediaProbe)>>,
     thumbnail_cache: Mutex<HashMap<String, (Instant, Arc<thumbnail::PreviewImage>)>>,
     ffmpeg_encoder_cache: Mutex<Option<Arc<HashSet<String>>>>,
@@ -66,6 +70,7 @@ impl Engine {
     pub fn new() -> Result<Self> {
         let paths = AppPaths::detect();
         crate::update::cleanup_stale_update_files();
+        cleanup_stale_download_artifacts(&paths.downloads_dir, Duration::from_secs(24 * 60 * 60));
         let config = Config::load(&paths);
         let client = reqwest::Client::builder()
             .user_agent(format!("Volvid/{}", env!("CARGO_PKG_VERSION")))
@@ -82,6 +87,7 @@ impl Engine {
             deps_cache: RwLock::new(None),
             runtime_deps_cache: RwLock::new(None),
             runtime_deps_lock: Mutex::new(()),
+            latest_cache: Mutex::new(None),
             probe_cache: Mutex::new(HashMap::new()),
             thumbnail_cache: Mutex::new(HashMap::new()),
             ffmpeg_encoder_cache: Mutex::new(None),
@@ -89,10 +95,11 @@ impl Engine {
     }
 
     pub fn config(&self) -> Config {
-        self.config
+        let config = self
+            .config
             .read()
-            .map(|config| config.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        config.clone()
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -101,9 +108,11 @@ impl Engine {
 
     pub fn save_config(&self, config: &Config) -> Result<()> {
         config.save(&self.paths)?;
-        if let Ok(mut current) = self.config.write() {
-            *current = config.clone();
-        }
+        let mut current = self
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = config.clone();
         Ok(())
     }
 
@@ -145,6 +154,36 @@ impl Engine {
         enriched
     }
 
+    /// Adds the latest upstream versions to an existing dependency snapshot.
+    /// Results are cached for six hours unless `force` is set.
+    pub async fn enrich_latest_versions(
+        &self,
+        mut deps: CheckDepsResult,
+        force: bool,
+        _cancel: Option<CancellationToken>,
+    ) -> CheckDepsResult {
+        let cached = if force {
+            None
+        } else {
+            self.latest_cache
+                .lock()
+                .await
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < LATEST_VERSIONS_TTL)
+                .map(|(_, latest)| latest.clone())
+        };
+        let latest = match cached {
+            Some(latest) => latest,
+            None => {
+                let latest = fetch_latest_versions(&self.client).await;
+                *self.latest_cache.lock().await = Some((Instant::now(), latest.clone()));
+                latest
+            }
+        };
+        apply_latest_versions(&mut deps, &latest, &self.paths);
+        deps
+    }
+
     pub async fn runtime_deps(&self) -> CheckDepsResult {
         if let Ok(cache) = self.runtime_deps_cache.read()
             && let Some((at, deps)) = cache.as_ref()
@@ -167,19 +206,15 @@ impl Engine {
         enriched
     }
 
-    pub fn invalidate_caches(&self) {
+    pub async fn invalidate_caches(&self) {
         if let Ok(mut cache) = self.deps_cache.write() {
             *cache = None;
         }
         if let Ok(mut cache) = self.runtime_deps_cache.write() {
             *cache = None;
         }
-        if let Ok(mut cache) = self.probe_cache.try_lock() {
-            cache.clear();
-        }
-        if let Ok(mut cache) = self.ffmpeg_encoder_cache.try_lock() {
-            *cache = None;
-        }
+        self.probe_cache.lock().await.clear();
+        *self.ffmpeg_encoder_cache.lock().await = None;
     }
 
     pub async fn probe_media(
@@ -374,7 +409,7 @@ impl Engine {
             progress,
         )
         .await?;
-        self.invalidate_caches();
+        self.invalidate_caches().await;
         Ok(())
     }
 }

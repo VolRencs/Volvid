@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -17,9 +17,9 @@ use crate::args::{
     single_output_template,
 };
 use crate::deps::ytrust_bin;
-use crate::ffmpeg::{cleanup_subtitle_sidecars, retag_audio_languages, transcode_video};
+use crate::ffmpeg::{retag_audio_languages, transcode_video};
 use crate::paths::{AppPaths, clean_abs};
-use crate::process::{ProcessError, ProcessLine, run_lines};
+use crate::process::{ProcessError, ProcessLine, run_lines_with_pid};
 use crate::ytrust::{format_progress_speed, postprocess_label};
 
 const SLOT_RESET_DELAY: Duration = Duration::from_millis(300);
@@ -69,6 +69,7 @@ async fn run_single(
         &url,
         &output_dir,
         &single_output_template(),
+        None,
         &tx,
         &cancel,
         encoders.as_deref(),
@@ -200,8 +201,19 @@ async fn run_playlist_entry(
         },
     );
     let template = playlist_output_template(&entry);
+    let prefix = format!("{:03} - ", entry.index);
     let result = run_one(
-        paths, deps, &request, slot, &entry.url, output_dir, &template, tx, cancel, encoders,
+        paths,
+        deps,
+        &request,
+        slot,
+        &entry.url,
+        output_dir,
+        &template,
+        Some(&prefix),
+        tx,
+        cancel,
+        encoders,
     )
     .await;
     send(
@@ -227,27 +239,57 @@ async fn run_playlist_entry(
     result
 }
 
-/// Removes partial files left by ytrust when a download is cancelled. ytrust
-/// cleans these itself on ordinary errors, but a killed process cannot.
+/// Tracks artifacts created by one ytrust run and removes them when the user
+/// cancels. ytrust cleans ordinary errors itself, but a killed process cannot.
+#[derive(Default)]
+struct TrackedArtifacts {
+    pid: Option<u32>,
+    paths: Vec<PathBuf>,
+}
+
 struct PartialCleanup {
     dir: PathBuf,
     video_id: Option<String>,
+    /// Playlist entries are prefixed with their index, which makes concurrent
+    /// workers in the same directory distinguishable.
+    prefix: Option<String>,
     started: SystemTime,
     cancel: CancellationToken,
+    before: HashSet<PathBuf>,
+    tracked: Arc<Mutex<TrackedArtifacts>>,
 }
 
 impl PartialCleanup {
-    fn new(dir: &Path, url: &str, cancel: &CancellationToken) -> Self {
+    fn new(
+        dir: &Path,
+        url: &str,
+        prefix: Option<String>,
+        cancel: &CancellationToken,
+        tracked: Arc<Mutex<TrackedArtifacts>>,
+    ) -> Self {
         let video_id = parse_target(url)
             .ok()
             .map(|target| target.video_id)
             .filter(|id| !id.is_empty());
+        let before = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
         Self {
             dir: dir.to_path_buf(),
             video_id,
+            prefix,
             started: SystemTime::now(),
             cancel: cancel.clone(),
+            before,
+            tracked,
         }
+    }
+
+    fn is_preexisting(&self, path: &Path) -> bool {
+        self.before.contains(path)
     }
 }
 
@@ -256,23 +298,46 @@ impl Drop for PartialCleanup {
         if !self.cancel.is_cancelled() {
             return;
         }
-        let Some(video_id) = self.video_id.as_deref() else {
-            return;
+        let (pid, tracked) = {
+            let state = self
+                .tracked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.pid, state.paths.clone())
         };
-        cleanup_partial_artifacts(&self.dir, video_id, self.started);
+        cleanup_partial_artifacts(
+            &self.dir,
+            self.video_id.as_deref(),
+            self.prefix.as_deref(),
+            self.started,
+            pid,
+            &self.before,
+            &tracked,
+        );
     }
 }
 
-fn cleanup_partial_artifacts(dir: &Path, video_id: &str, started: SystemTime) {
-    let marker = format!("[{video_id}]");
+#[allow(clippy::too_many_arguments)]
+fn cleanup_partial_artifacts(
+    dir: &Path,
+    video_id: Option<&str>,
+    prefix: Option<&str>,
+    started: SystemTime,
+    pid: Option<u32>,
+    before: &HashSet<PathBuf>,
+    tracked_paths: &[PathBuf],
+) {
+    let marker = video_id.map(|id| format!("[{id}]"));
     let cutoff = started
         .checked_sub(Duration::from_secs(2))
         .unwrap_or(started);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let tracked: HashSet<&Path> = tracked_paths.iter().map(PathBuf::as_path).collect();
     let mut removed = 0usize;
     for entry in entries.flatten() {
+        let path = entry.path();
         if !entry
             .file_type()
             .map(|kind| kind.is_file())
@@ -284,14 +349,29 @@ fn cleanup_partial_artifacts(dir: &Path, video_id: &str, started: SystemTime) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.contains(&marker) || !is_partial_artifact(name, &marker) {
+        let exact = tracked.contains(path.as_path());
+        let owned_by_pid = pid.is_some_and(|pid| {
+            let marker = format!(".{pid}");
+            (name.contains(&format!("{marker}.")) || name.ends_with(&marker))
+                && is_cleanup_artifact(name, Some(pid))
+        });
+        let scoped = is_in_scope(name, marker.as_deref(), prefix) || owned_by_pid;
+        if !exact && !scoped {
             continue;
         }
-        let path = entry.path();
+        if !exact && !is_cleanup_artifact(name, pid) {
+            continue;
+        }
         let fresh = std::fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
             .is_ok_and(|modified| modified >= cutoff);
-        if !fresh {
+        // A file that existed before this run is only removed if ytrust
+        // touched it during the run (an old .part being resumed), never if it
+        // is user data.
+        if before.contains(&path) && (!is_cleanup_artifact(name, pid) || !fresh) {
+            continue;
+        }
+        if !exact && !fresh {
             continue;
         }
         if remove_with_retries(&path) {
@@ -301,40 +381,119 @@ fn cleanup_partial_artifacts(dir: &Path, video_id: &str, started: SystemTime) {
     if removed > 0 {
         tracing::info!(
             removed,
-            video_id,
+            video_id = video_id.unwrap_or(""),
             dir = %dir.display(),
             "removed cancelled download artifacts"
         );
     }
 }
 
-fn is_partial_artifact(name: &str, marker: &str) -> bool {
-    if name.to_ascii_lowercase().ends_with(".part") {
+fn is_in_scope(name: &str, marker: Option<&str>, prefix: Option<&str>) -> bool {
+    if let Some(prefix) = prefix
+        && (name.starts_with(prefix) || name.starts_with(&format!(".{prefix}")))
+    {
+        return true;
+    }
+    marker.is_some_and(|marker| name.contains(marker))
+}
+
+/// Recognizes the temporary files produced by ytrust 1.6 and by Volvid's
+/// post-processing. The destination extension is part of the ytrust temp
+/// name, so matching from the right is essential.
+fn is_cleanup_artifact(name: &str, pid: Option<u32>) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".part")
+        || lower.ends_with(".part.state")
+        || lower.ends_with(".part.lock")
+        || lower.ends_with(".bak-volvid")
+        || lower.contains(".part.state.tmp.")
+        || lower.contains(".part.orphan-")
+        || lower.contains(".part.state.orphan-")
+    {
         return true;
     }
     if !name.starts_with('.') {
         return false;
     }
-    let Some((_, after)) = name.rsplit_once(marker) else {
-        return false;
-    };
-    let tail = after.trim_start_matches('.');
-    let mut parts = tail.rsplitn(3, '.');
-    let Some(extension) = parts.next() else {
-        return false;
-    };
-    let Some(pid) = parts.next() else {
-        return false;
-    };
-    let Some(kind) = parts.next() else {
-        return false;
-    };
-    !extension.is_empty()
-        && pid.parse::<u32>().is_ok()
-        && matches!(
-            kind.to_ascii_lowercase().as_str(),
-            "download" | "merge" | "audio" | "embed" | "remux" | "backup"
-        )
+    if name.contains(".transcode-") || name.contains(".retag-") {
+        return true;
+    }
+    match pid {
+        Some(pid) => {
+            let suffix = format!(".{pid}");
+            name.contains(&format!("{suffix}.")) || name.ends_with(&suffix)
+        }
+        None => true,
+    }
+}
+
+/// Removes artifacts left behind by a hard kill or crash. Only well-known
+/// temporary names older than `max_age` are touched.
+pub fn cleanup_stale_download_artifacts(dir: &Path, max_age: Duration) {
+    fn scan(dir: &Path, cutoff: SystemTime, removed: &mut usize, depth: usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                // Playlists are one level deep.
+                if depth < 1 {
+                    scan(&path, cutoff, removed, depth + 1);
+                }
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_stale_artifact(&name) {
+                continue;
+            }
+            let fresh = std::fs::metadata(&path)
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified >= cutoff);
+            if fresh {
+                continue;
+            }
+            if remove_with_retries(&path) {
+                *removed += 1;
+            }
+        }
+    }
+
+    let cutoff = SystemTime::now()
+        .checked_sub(max_age)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut removed = 0;
+    scan(dir, cutoff, &mut removed, 0);
+    if removed > 0 {
+        tracing::info!(removed, dir = %dir.display(), "removed stale download artifacts");
+    }
+}
+
+fn is_stale_artifact(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".part")
+        || lower.ends_with(".part.state")
+        || lower.ends_with(".part.lock")
+        || lower.ends_with(".bak-volvid")
+        || lower.contains(".part.orphan-")
+        || lower.contains(".part.state.orphan-")
+        || lower.contains(".transcode-")
+        || lower.contains(".retag-")
+        || (name.starts_with('.')
+            && [
+                ".video.",
+                ".audio.",
+                ".source.",
+                ".merge.",
+                ".download.",
+                ".embed.",
+                ".remux.",
+                ".backup.",
+            ]
+            .iter()
+            .any(|kind| lower.contains(kind)))
 }
 
 fn remove_with_retries(path: &Path) -> bool {
@@ -372,6 +531,7 @@ async fn run_one(
     url: &str,
     output_dir: &Path,
     output_template: &str,
+    scope_prefix: Option<&str>,
     tx: &mpsc::UnboundedSender<DlUpdate>,
     cancel: &CancellationToken,
     encoders: Option<&HashSet<String>>,
@@ -380,7 +540,18 @@ async fn run_one(
     if formats.is_empty() {
         formats.push(String::new());
     }
-    let _partial_cleanup = PartialCleanup::new(output_dir, url, cancel);
+    let tracked = Arc::new(Mutex::new(TrackedArtifacts::default()));
+    let partial_cleanup = PartialCleanup::new(
+        output_dir,
+        url,
+        scope_prefix.map(str::to_owned),
+        cancel,
+        tracked.clone(),
+    );
+    let mut progress = ProgressState {
+        tracked: tracked.clone(),
+        ..ProgressState::default()
+    };
     let mut last_result: Result<(), String> = Err("download failed".to_owned());
     for (index, format) in formats.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -404,6 +575,10 @@ async fn run_one(
                 },
             );
         }
+        progress.output_path.clear();
+        progress.error_text.clear();
+        progress.extra_files.clear();
+        progress.done_files.clear();
         let args = build_download_args(
             request,
             &deps,
@@ -413,7 +588,6 @@ async fn run_one(
             format,
             &["--no-playlist".to_owned()],
         );
-        let mut progress = ProgressState::default();
         let Some(ytrust) = ytrust_bin(&deps) else {
             return Err("ytrust is required".to_owned());
         };
@@ -431,11 +605,41 @@ async fn run_one(
             last_result = Err(err.to_string());
             continue;
         }
+        if request.profile.mode == DownloadMode::Audio {
+            let requested = request
+                .profile
+                .audio_langs
+                .iter()
+                .filter(|lang| !lang.trim().is_empty())
+                .count();
+            let produced = progress
+                .done_files
+                .iter()
+                .filter(|file| file.kind == "audio")
+                .count();
+            if requested > 1 && produced < requested {
+                return Err(volvid_i18n::strings(request.locale)
+                    .audio_tracks_missing
+                    .replacen("%d", &produced.to_string(), 1)
+                    .replacen("%d", &requested.to_string(), 1));
+            }
+            if let Some(first) = progress.done_files.iter().find(|file| file.kind == "audio") {
+                progress.output_path = first.path.clone();
+            }
+        }
         let mut output_path = progress.output_path.clone();
         if output_path.as_os_str().is_empty() {
             last_result = Err("downloaded file path is unknown".to_owned());
             continue;
         }
+        if !output_path.is_file() {
+            last_result = Err(format!(
+                "downloaded file is missing: {}",
+                output_path.display()
+            ));
+            continue;
+        }
+        track_path(&progress, &output_path);
         match transcode_video(
             &paths,
             &deps,
@@ -446,7 +650,10 @@ async fn run_one(
         )
         .await
         {
-            Ok(Some(final_path)) => output_path = final_path,
+            Ok(Some(final_path)) => {
+                output_path = final_path;
+                track_path(&progress, &output_path);
+            }
             Ok(None) => {}
             Err(err) => {
                 last_result = Err(err.to_string());
@@ -456,9 +663,12 @@ async fn run_one(
         if request.profile.wants_subtitles() {
             let embedded = !request.profile.video_container.eq_ignore_ascii_case("webm");
             if embedded {
-                cleanup_subtitle_sidecars(&output_path, &request.profile.sub_langs);
-                for sidecar in &progress.extra_files {
-                    let _ = std::fs::remove_file(sidecar);
+                // Only remove sidecars created by this run. A pre-existing
+                // user subtitle must survive even when ytrust reports it.
+                for sidecar in progress.extra_files.clone() {
+                    if !partial_cleanup.is_preexisting(&sidecar) {
+                        let _ = std::fs::remove_file(&sidecar);
+                    }
                 }
             }
         }
@@ -473,11 +683,27 @@ async fn run_one(
             )
             .await
         {
+            if cancel.is_cancelled() {
+                return Err(volvid_i18n::strings(request.locale)
+                    .operation_cancelled
+                    .to_owned());
+            }
             tracing::warn!(%err, "could not retag audio languages");
+        }
+        if cancel.is_cancelled() {
+            return Err(volvid_i18n::strings(request.locale)
+                .operation_cancelled
+                .to_owned());
         }
         return Ok(());
     }
     last_result
+}
+
+#[derive(Clone, Debug, Default)]
+struct DoneFile {
+    path: PathBuf,
+    kind: String,
 }
 
 #[derive(Default)]
@@ -485,6 +711,8 @@ struct ProgressState {
     output_path: PathBuf,
     error_text: String,
     extra_files: Vec<PathBuf>,
+    done_files: Vec<DoneFile>,
+    tracked: Arc<Mutex<TrackedArtifacts>>,
 }
 
 async fn run_ytrust_download(
@@ -496,9 +724,20 @@ async fn run_ytrust_download(
     cancel: &CancellationToken,
     progress: &mut ProgressState,
 ) -> Result<()> {
-    let status = run_lines(bin, args, None, Some(cancel.clone()), |line| {
-        handle_line(line, slot, locale, tx, progress)
-    })
+    let tracked = progress.tracked.clone();
+    let status = run_lines_with_pid(
+        bin,
+        args,
+        None,
+        Some(cancel.clone()),
+        move |pid| {
+            let mut state = tracked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.pid = Some(pid);
+        },
+        |line| handle_line(line, slot, locale, tx, progress),
+    )
     .await
     .map_err(ProcessError::into_anyhow)?;
     if !status.success() {
@@ -510,6 +749,19 @@ async fn run_ytrust_download(
         bail!("{message}");
     }
     Ok(())
+}
+
+fn track_path(progress: &ProgressState, path: &Path) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    let mut tracked = progress
+        .tracked
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !tracked.paths.iter().any(|existing| existing == path) {
+        tracked.paths.push(path.to_path_buf());
+    }
 }
 
 fn handle_line(
@@ -605,17 +857,49 @@ fn handle_line(
             let Some(path) = value.get("path").and_then(Value::as_str) else {
                 return;
             };
+            let path = PathBuf::from(path);
             match value.get("kind").and_then(Value::as_str) {
-                Some("subtitle") => progress.extra_files.push(PathBuf::from(path)),
-                Some("thumbnail") => progress.output_path = PathBuf::from(path),
+                Some("subtitle") => {
+                    progress.extra_files.push(path.clone());
+                    track_path(progress, &path);
+                }
+                Some("thumbnail") => {
+                    progress.output_path = path.clone();
+                    track_path(progress, &path);
+                }
                 _ => {}
             }
         }
         Some("done") => {
-            if let Some(path) = value.get("filepath").and_then(Value::as_str)
-                && !path.is_empty()
-            {
-                progress.output_path = PathBuf::from(path);
+            let Some(path) = value.get("filepath").and_then(Value::as_str) else {
+                return;
+            };
+            if path.is_empty() {
+                return;
+            }
+            let path = PathBuf::from(path);
+            let kind = value
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let skipped = value
+                .get("skipped")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let simulated = value
+                .get("simulated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !simulated {
+                progress.done_files.push(DoneFile {
+                    path: path.clone(),
+                    kind,
+                });
+                if !skipped {
+                    track_path(progress, &path);
+                }
+                progress.output_path = path;
             }
         }
         Some("error") => {
@@ -624,19 +908,6 @@ fn handle_line(
             {
                 progress.error_text = message.to_owned();
             }
-        }
-        Some("fallback") => {
-            // ytrust 1.3.x retries cold CDN 403s first, then falls back to a
-            // muxed format so the UI can explain the quality change.
-            send(
-                tx,
-                DlUpdate {
-                    event_type: DlEventType::Fallback,
-                    slot,
-                    text: volvid_i18n::strings(locale).fallback_muxed.to_owned(),
-                    ..DlUpdate::default()
-                },
-            );
         }
         _ => {}
     }
@@ -772,32 +1043,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_ytrust_fallback_event() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut progress = ProgressState::default();
-        let event = serde_json::json!({
-            "v": 1,
-            "event": "fallback",
-            "reason": "http_forbidden",
-            "from": {"formats": [{"format_id": "160"}]},
-            "to": {"formats": [{"format_id": "18"}]}
-        });
-        handle_line(
-            ProcessLine {
-                stdout: true,
-                text: event.to_string(),
-            },
-            0,
-            Locale::En,
-            &tx,
-            &mut progress,
-        );
-        let update = rx.try_recv().unwrap();
-        assert_eq!(update.event_type, DlEventType::Fallback);
-        assert!(update.text.contains("muxed"));
-    }
-
-    #[test]
     fn normalizes_workers_and_output() {
         let paths = crate::AppPaths::detect();
         let request = DownloadRequest {
@@ -922,33 +1167,35 @@ mod tests {
     }
 
     #[test]
-    fn identifies_ytrust_partial_artifacts() {
-        let marker = "[dQw4w9WgXcQ]";
-        assert!(is_partial_artifact(
-            "Video [dQw4w9WgXcQ].mp4.1234.part",
-            marker
-        ));
-        assert!(is_partial_artifact(
-            ".Video [dQw4w9WgXcQ].137.999.video.part",
-            marker
-        ));
-        assert!(is_partial_artifact(
-            ".Title.with.dots [dQw4w9WgXcQ].merge.1234.mp4",
-            marker
-        ));
-        assert!(is_partial_artifact(
-            ".Video [dQw4w9WgXcQ].audio.1234.mp3",
-            marker
-        ));
-        assert!(!is_partial_artifact("Video [dQw4w9WgXcQ].mp4", marker));
-        assert!(!is_partial_artifact(
-            ".Video [dQw4w9WgXcQ].unknown.1234.mp4",
-            marker
-        ));
-        assert!(!is_partial_artifact(
-            ".Video [dQw4w9WgXcQ].merge.notapid.mp4",
-            marker
-        ));
+    fn identifies_real_ytrust_artifacts() {
+        let pid = Some(1234);
+        for name in [
+            "Video [id].mp4.1234.part",
+            ".Video [id].mp4.137.999.video.part",
+            ".Video [id].mp4.137.999.video.part.state",
+            ".Video [id].mp4.137.999.video.part.state.tmp.1234",
+            ".Video [id].mp4.137.999.video.part.orphan-123-1234",
+            ".Video [id].mp4.merge.1234.mp4",
+            ".Video [id].mp4.audio.1234.mp3",
+            ".Video [id].mp4.video.137.1234.mp4",
+            ".Video [id].mp4.audio.140.1.1234.m4a",
+            ".Video [id].mp4.download.1234.mp4",
+            ".Video [id].mp4.transcode-Ab12.mp4",
+            "Video [id].mp4.bak-volvid",
+        ] {
+            assert!(
+                is_cleanup_artifact(name, pid),
+                "{name} should be an artifact"
+            );
+        }
+        for name in [
+            "Video [id].mp4",
+            "Video [id].en.mp3",
+            "Video [id].en.srt",
+            ".Video [id].mp4.unknown.9999.mp4",
+        ] {
+            assert!(!is_cleanup_artifact(name, pid), "{name} should be kept");
+        }
     }
 
     #[test]
@@ -959,23 +1206,30 @@ mod tests {
         let removed = [
             format!("Video [{video_id}].mp4.1234.part"),
             format!(".Video [{video_id}].137.999.video.part"),
-            format!(".Video [{video_id}].merge.1234.mp4"),
-            format!(".Video [{video_id}].audio.1234.mp3"),
-            format!(".Video [{video_id}].download.1234.mp4"),
+            format!(".Video [{video_id}].mp4.merge.1234.mp4"),
+            format!(".Video [{video_id}].mp4.audio.1234.mp3"),
+            format!(".Video [{video_id}].mp4.video.137.1234.mp4"),
+            format!(".Video [{video_id}].mp4.download.1234.mp4"),
         ];
         let kept = [
-            format!("Other [{other_id}].mp4.1234.part"),
+            format!("Other [{other_id}].mp4.9999.part"),
             format!("Video [{video_id}].mp4"),
-            ".unrelated.merge.1234.mp4".to_owned(),
+            ".unrelated.merge.9999.mp4".to_owned(),
         ];
         for name in removed.iter().chain(kept.iter()) {
             std::fs::write(dir.path().join(name), b"data").unwrap();
         }
 
+        let tracked = vec![dir.path().join(format!("Video [{video_id}].en.mp3"))];
+        std::fs::write(&tracked[0], b"data").unwrap();
         cleanup_partial_artifacts(
             dir.path(),
-            video_id,
+            Some(video_id),
+            None,
             SystemTime::now() - Duration::from_secs(1),
+            Some(1234),
+            &HashSet::new(),
+            &tracked,
         );
 
         for name in &removed {
@@ -984,25 +1238,62 @@ mod tests {
         for name in &kept {
             assert!(dir.path().join(name).exists(), "{name} should be kept");
         }
+        assert!(
+            !tracked[0].exists(),
+            "tracked audio output should be removed"
+        );
+    }
+
+    #[test]
+    fn cleanup_protects_preexisting_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let preexisting = dir.path().join("Video [id].en.mp3");
+        std::fs::write(&preexisting, b"user data").unwrap();
+        let before = HashSet::from([preexisting.clone()]);
+        cleanup_partial_artifacts(
+            dir.path(),
+            Some("id"),
+            None,
+            SystemTime::now() - Duration::from_secs(1),
+            Some(1234),
+            &before,
+            std::slice::from_ref(&preexisting),
+        );
+        assert!(preexisting.exists());
     }
 
     #[test]
     fn cleanup_guard_removes_artifacts_only_after_cancellation() {
         let dir = tempfile::tempdir().unwrap();
         let cancelled_part = dir.path().join("Video [dQw4w9WgXcQ].mp4.1234.part");
-        std::fs::write(&cancelled_part, b"data").unwrap();
+        let tracked = Arc::new(Mutex::new(TrackedArtifacts::default()));
 
         let not_cancelled = CancellationToken::new();
         {
-            let _guard =
-                PartialCleanup::new(dir.path(), "https://youtu.be/dQw4w9WgXcQ", &not_cancelled);
+            let _guard = PartialCleanup::new(
+                dir.path(),
+                "https://youtu.be/dQw4w9WgXcQ",
+                None,
+                &not_cancelled,
+                tracked.clone(),
+            );
+            std::fs::write(&cancelled_part, b"data").unwrap();
         }
         assert!(cancelled_part.exists());
 
+        std::fs::remove_file(&cancelled_part).unwrap();
         let cancel = CancellationToken::new();
         cancel.cancel();
+        let tracked = Arc::new(Mutex::new(TrackedArtifacts::default()));
         {
-            let _guard = PartialCleanup::new(dir.path(), "https://youtu.be/dQw4w9WgXcQ", &cancel);
+            let _guard = PartialCleanup::new(
+                dir.path(),
+                "https://youtu.be/dQw4w9WgXcQ",
+                None,
+                &cancel,
+                tracked,
+            );
+            std::fs::write(&cancelled_part, b"data").unwrap();
         }
         assert!(!cancelled_part.exists());
     }

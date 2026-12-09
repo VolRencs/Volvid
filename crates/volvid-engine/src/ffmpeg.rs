@@ -115,7 +115,10 @@ fn transcode_final_path(input: &Path, container: &str) -> PathBuf {
         .unwrap_or_default();
     if current.eq_ignore_ascii_case(container) || current.is_empty() {
         if current.is_empty() {
-            return PathBuf::from(format!("{}.{}", input.display(), container));
+            let mut path = input.as_os_str().to_os_string();
+            path.push(".");
+            path.push(container);
+            return PathBuf::from(path);
         }
         return input.to_path_buf();
     }
@@ -452,50 +455,6 @@ pub async fn retag_audio_languages(
     }
     finalize_file(&temp, video_path)?;
     Ok(())
-}
-
-pub fn cleanup_subtitle_sidecars(video_path: &Path, langs: &[String]) {
-    let Some(base) = video_path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-    else {
-        return;
-    };
-    let Some(dir) = video_path.parent() else {
-        return;
-    };
-    let mut names = Vec::new();
-    if langs.iter().any(|lang| lang == "all") {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            let prefix = format!("{}.", base.to_ascii_lowercase());
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let lower = name.to_ascii_lowercase();
-                if lower.starts_with(&prefix)
-                    && (lower.ends_with(".srt") || lower.ends_with(".vtt"))
-                {
-                    names.push(name);
-                }
-            }
-        }
-    } else {
-        for lang in langs {
-            let lang = lang.trim();
-            if lang.is_empty() {
-                continue;
-            }
-            for ext in [".srt", ".vtt"] {
-                names.push(format!("{base}.{lang}{ext}"));
-                names.push(format!("{base}.{lang}.auto{ext}"));
-            }
-        }
-    }
-    for name in names {
-        let path = dir.join(&name);
-        if path.is_file() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 /// Renders the ffmpeg argument template with the actual input path.

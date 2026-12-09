@@ -161,14 +161,8 @@ fn browser_roots(_home: &Path) -> Vec<(&'static str, Vec<PathBuf>)> {
 
 fn scan_browser_root(browser: &str, root: &Path, out: &mut Vec<Candidate>) {
     let mut profiles = Vec::new();
-    if root.join("cookies.sqlite").exists() || root.join("Network/Cookies").exists() {
+    if cookie_modified(root).is_some() {
         profiles.push(root.to_path_buf());
-    }
-    for name in ["Default", "Guest Profile", "System Profile"] {
-        let path = root.join(name);
-        if path.is_dir() {
-            profiles.push(path);
-        }
     }
     if let Ok(entries) = std::fs::read_dir(root) {
         for entry in entries.flatten() {
@@ -177,18 +171,18 @@ fn scan_browser_root(browser: &str, root: &Path, out: &mut Vec<Candidate>) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("Profile ")
-                || name.ends_with(".default")
-                || name.contains(".default-")
-            {
+            // Chromium/Firefox profile names are not standardized; any
+            // directory containing a supported cookie database is a candidate.
+            if cookie_modified(&path).is_some() {
                 profiles.push(path.clone());
             }
             if name == "Profiles"
                 && let Ok(sub) = std::fs::read_dir(path)
             {
                 for sub_entry in sub.flatten() {
-                    if sub_entry.path().is_dir() {
-                        profiles.push(sub_entry.path());
+                    let sub_path = sub_entry.path();
+                    if sub_path.is_dir() && cookie_modified(&sub_path).is_some() {
+                        profiles.push(sub_path);
                     }
                 }
             }

@@ -184,7 +184,6 @@ impl JobStatus {
 
 #[derive(Clone, Debug, Default)]
 pub struct SlotView {
-    pub title: String,
     pub pct: f64,
     pub done_b: i64,
     pub total_b: i64,
@@ -245,7 +244,6 @@ impl JobView {
         if let Some(slot) = self.slots.get_mut(update.slot) {
             match update.event_type {
                 DlEventType::Start => {
-                    slot.title = update.text.clone();
                     slot.label.clear();
                     slot.proc = false;
                 }
@@ -409,7 +407,6 @@ pub enum AppEvent {
     OpenFolder(Result<(), String>),
     ConfigSaved(Result<(), String>),
     HistorySaved(Result<(), String>),
-    Toast(String, ToastKind),
 }
 
 #[derive(Clone, Debug)]
@@ -633,24 +630,31 @@ impl AppState {
                     return;
                 }
                 self.quality_loading = false;
+                let previous = self.draft.quality.clone();
                 match result {
                     Ok(choices) if !choices.is_empty() => {
                         self.quality_error = None;
                         self.quality_choices = choices;
-                        self.draft.quality = self.quality_choices.first().cloned();
                     }
                     Ok(_) => {
                         self.quality_error = Some(self.s().quality_failed.to_owned());
                         self.quality_choices = default_quality(self.locale);
-                        self.draft.quality = self.quality_choices.first().cloned();
                     }
                     Err(err) => {
                         let detail = engine_error_text(&err, self.locale);
                         self.quality_error = Some(format!("{}: {detail}", self.s().quality_failed));
                         self.quality_choices = default_quality(self.locale);
-                        self.draft.quality = self.quality_choices.first().cloned();
                     }
                 }
+                self.draft.quality = previous
+                    .filter(|previous| {
+                        self.quality_choices.iter().any(|choice| {
+                            choice.height == previous.height
+                                && choice.best == previous.best
+                                && choice.worst == previous.worst
+                        })
+                    })
+                    .or_else(|| self.quality_choices.first().cloned());
             }
             AppEvent::Search { op, result } => {
                 if op != self.search_op {
@@ -703,6 +707,9 @@ impl AppState {
                 match result {
                     Ok(()) => {
                         self.toast(format!("{} {}", self.s().success, key), ToastKind::Success);
+                    }
+                    Err(err) if err.to_ascii_lowercase().contains("cancelled") => {
+                        self.toast(self.s().operation_cancelled, ToastKind::Info);
                     }
                     Err(err) => self.toast(
                         format!(
@@ -802,9 +809,6 @@ impl AppState {
                     );
                 }
             }
-            AppEvent::Toast(text, kind) => {
-                self.toast(text, kind);
-            }
         }
     }
 
@@ -819,6 +823,19 @@ impl AppState {
                 job.status = JobStatus::Queued;
                 job.elapsed = job.started_at.elapsed();
                 None
+            } else if matches!(job.status, JobStatus::Paused | JobStatus::Cancelled)
+                && result.is_ok()
+            {
+                // The backend finished just as the user paused/cancelled. A
+                // successful terminal result is still a completed download.
+                job.status = JobStatus::Completed;
+                job.elapsed = job.started_at.elapsed();
+                if !job.recorded {
+                    job.recorded = true;
+                    Some(HistoryItem::from_job(job))
+                } else {
+                    None
+                }
             } else if !matches!(
                 job.status,
                 JobStatus::Active | JobStatus::Completed | JobStatus::Failed
@@ -831,6 +848,8 @@ impl AppState {
                     } else {
                         JobStatus::Failed
                     };
+                } else if job.status == JobStatus::Completed && result.is_err() {
+                    job.status = JobStatus::Failed;
                 }
                 job.elapsed = job.started_at.elapsed();
                 if let Err(err) = result
@@ -840,6 +859,11 @@ impl AppState {
                 }
                 if job.status == JobStatus::Failed && job.error.is_none() {
                     job.error = Some(failure_text);
+                }
+                for slot in &mut job.slots {
+                    slot.speed.clear();
+                    slot.speed_bps = 0;
+                    slot.eta_secs = 0;
                 }
                 if matches!(job.status, JobStatus::Failed | JobStatus::Completed) && !job.recorded {
                     job.recorded = true;

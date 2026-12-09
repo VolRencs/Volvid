@@ -1,5 +1,41 @@
 # Changelog
 
+## 8.2.0
+
+### Changed
+
+- Updated Rust to 1.100.1 and refreshed all direct Cargo dependencies.
+- Requires **ytrust 1.6.0** or newer in the 1.x series and **Node.js 26+**.
+- Removed the obsolete ytrust muxed-fallback event; Volvid's own quality
+  fallback remains.
+- The dependency manager now shows installed and latest available versions and
+  skips re-downloading dependencies that are already current.
+- Managed FFmpeg installs are verified against the upstream SHA-256 and record
+  their build for update checks.
+
+### Fixed
+
+- Cancelling a download now removes ytrust 1.6 parallel state, intermediate
+  streams, merge/remux/audio temps, sidecar files and multi-language audio
+  outputs. Pre-existing user files are preserved.
+- Audio mode reports an error instead of silently succeeding when fewer
+  requested language files were produced.
+- Multi-language video no longer falls back to a single muxed audio stream.
+- A cancelled job can no longer race a newly started job and delete its files.
+- Shutdown waits for download cleanup before exiting.
+- Update installation uses an exclusive lock, revalidates the target version,
+  and replaces the executable atomically on Unix.
+- Update manifests require both a size and a SHA-256 checksum.
+- Browser cookie detection accepts root-level `Cookies` and custom profile
+  directory names.
+- Modal overlays block mouse input to the page underneath.
+- Pausing or cancelling near completion no longer loses the completed job or
+  its history entry.
+- Playlist size estimates are no longer multiplied twice.
+- Audio/thumbnail downloads are not blocked by an unnecessary quality scan.
+- Configuration and history writes are ordered so older snapshots cannot
+  overwrite newer ones.
+
 ## 8.1.5
 
 ### Fixed

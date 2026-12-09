@@ -30,7 +30,9 @@ impl std::fmt::Display for Locale {
 
 /// Maps free-form input ("ru", "rus", ...) to a locale.
 pub fn parse_locale(raw: &str) -> Locale {
-    match raw.trim().to_lowercase().as_str() {
+    let normalized = raw.trim().to_lowercase().replace('_', "-");
+    let primary = normalized.split('-').next().unwrap_or_default();
+    match primary {
         "ru" | "rus" | "russian" => Locale::Ru,
         _ => Locale::En,
     }
@@ -43,6 +45,8 @@ mod tests {
     #[test]
     fn parses_and_displays_locale_codes() {
         assert_eq!(parse_locale(" RU "), Locale::Ru);
+        assert_eq!(parse_locale("ru-RU"), Locale::Ru);
+        assert_eq!(parse_locale("ru_RU"), Locale::Ru);
         assert_eq!(parse_locale("english"), Locale::En);
         assert_eq!(Locale::En.code(), "en");
         assert_eq!(Locale::Ru.to_string(), "ru");

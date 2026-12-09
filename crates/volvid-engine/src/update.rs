@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use semver::Version;
@@ -24,6 +26,8 @@ const LATEST_MANIFEST_URL: &str =
     "https://github.com/VolRencs/Volvid/releases/latest/download/latest.json";
 const GITHUB_API: &str = "https://api.github.com/repos/VolRencs/Volvid/releases/latest";
 const MANIFEST_ENV: &str = "VOLVID_UPDATE_MANIFEST";
+const READY_ENV: &str = "VOLVID_UPDATE_READY_FILE";
+const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const RELEASE_PATH_PREFIX: &str = "VolRencs/Volvid/releases/download/";
 
 const DOWNLOAD_ATTEMPTS: usize = 3;
@@ -113,15 +117,17 @@ fn manifest_to_info(
     if !valid_update_url(&asset.url, asset_name) {
         bail!("release {latest} contains an invalid download URL for {platform}");
     }
-    if asset.size == Some(0) {
-        bail!("release {latest} contains an empty build for {platform}");
-    }
-    let sha256 = normalize_sha256(asset.sha256.as_deref())?;
+    let size = asset
+        .size
+        .filter(|size| *size > 0)
+        .context("release manifest is missing the build size")?;
+    let sha256 = normalize_sha256(asset.sha256.as_deref())?
+        .context("release manifest is missing the build SHA-256")?;
     Ok(Some(UpdateInfo {
         latest,
         download_url: asset.url.trim().to_owned(),
-        sha256,
-        size: asset.size,
+        sha256: Some(sha256),
+        size: Some(size),
     }))
 }
 
@@ -250,9 +256,13 @@ pub async fn apply_update(
     if !valid_update_url(&info.download_url, update_asset_name()) {
         bail!("invalid update URL");
     }
+    if !version_gt(&info.latest, env!("CARGO_PKG_VERSION")) {
+        bail!("already running the latest version");
+    }
     let exe = std::env::current_exe().context("locate executable")?;
     let install_dir = exe.parent().context("executable has no parent directory")?;
     ensure_install_dir_writable(install_dir)?;
+    let _lock = UpdateLock::acquire(install_dir)?;
 
     let staged = staged_path(&exe, &info.latest);
     remove_file_force(&staged);
@@ -326,6 +336,7 @@ async fn download_verified(
             client,
             &info.download_url,
             destination,
+            info.size.unwrap_or(256 * 1024 * 1024),
             locale,
             Some(progress),
             cancel.clone(),
@@ -483,27 +494,78 @@ async fn install_staged(exe: &Path, staged: &Path) -> Result<()> {
 }
 
 fn install_staged_sync(exe: &Path, staged: &Path) -> Result<()> {
-    let old = old_path(exe, std::process::id());
-    remove_file_force(&old);
-    retry_rename(exe, &old)
-        .with_context(|| format!("move current executable to {}", old.display()))?;
-    if let Err(err) = retry_rename(staged, exe) {
-        let rollback = retry_rename(&old, exe).or_else(|first| {
-            std::fs::copy(&old, exe).map(|_| ()).map_err(|second| {
-                std::io::Error::other(format!("rename failed: {first}; copy failed: {second}"))
-            })
-        });
-        if rollback.is_ok() {
-            remove_file_force(&old);
+    #[cfg(not(windows))]
+    {
+        // Keep a copy for rollback, then replace the running executable
+        // atomically with rename.
+        let old = old_path(exe, std::process::id());
+        remove_file_force(&old);
+        if exe.is_file() {
+            std::fs::copy(exe, &old).context("backup current executable")?;
         }
-        let rollback_text = rollback
-            .map(|()| "restored".to_owned())
-            .unwrap_or_else(|rollback| rollback.to_string());
-        return Err(anyhow::anyhow!(
-            "install downloaded executable: {err}; previous executable: {rollback_text}"
-        ));
+        retry_rename(staged, exe).with_context(|| format!("replace executable {}", exe.display()))
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        let old = old_path(exe, std::process::id());
+        remove_file_force(&old);
+        retry_rename(exe, &old)
+            .with_context(|| format!("move current executable to {}", old.display()))?;
+        if let Err(err) = retry_rename(staged, exe) {
+            let rollback = retry_rename(&old, exe).or_else(|first| {
+                std::fs::copy(&old, exe).map(|_| ()).map_err(|second| {
+                    std::io::Error::other(format!("rename failed: {first}; copy failed: {second}"))
+                })
+            });
+            if rollback.is_ok() {
+                remove_file_force(&old);
+            }
+            let rollback_text = rollback
+                .map(|()| "restored".to_owned())
+                .unwrap_or_else(|rollback| rollback.to_string());
+            return Err(anyhow::anyhow!(
+                "install downloaded executable: {err}; previous executable: {rollback_text}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct UpdateLock {
+    path: PathBuf,
+}
+
+impl UpdateLock {
+    fn acquire(dir: &Path) -> Result<Self> {
+        const STALE: Duration = Duration::from_secs(10 * 60);
+        let shared = dir.join(".volvid-update.lock");
+        for attempt in 0..2 {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&shared)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(Self { path: shared });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                    if !older_than(&shared, STALE) {
+                        bail!("another Volvid update is already in progress");
+                    }
+                    remove_file_force(&shared);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        bail!("another Volvid update is already in progress")
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        remove_file_force(&self.path);
+    }
 }
 
 fn retry_rename(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -624,11 +686,14 @@ pub fn spawn_restart() -> Result<()> {
     if !exe.is_file() {
         bail!("executable not found: {}", exe.display());
     }
+    let ready = ready_path(&exe);
+    remove_file_force(&ready);
     let mut command = std_command(&exe);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .env(READY_ENV, &ready);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -638,17 +703,39 @@ pub fn spawn_restart() -> Result<()> {
         .spawn()
         .with_context(|| format!("restart {}", exe.display()))?;
     let pid = child.id();
-    // Catch a binary that cannot even stay alive (missing runtime library,
-    // immediate startup panic) before the old process exits. The caller rolls
-    // back to the previous executable when this fails.
-    std::thread::sleep(Duration::from_millis(700));
-    match child.try_wait() {
-        Ok(Some(status)) => bail!("updated Volvid exited immediately ({status})"),
-        Ok(None) => {}
-        Err(err) => bail!("could not check the updated Volvid process: {err}"),
+    // Wait for the new process to open its window and write the readiness
+    // marker. A binary that starts but cannot initialize GPUI/GPU/Wayland is
+    // still a failed update and must be rolled back before this process exits.
+    let deadline = Instant::now() + READY_TIMEOUT;
+    loop {
+        if ready.is_file() {
+            remove_file_force(&ready);
+            tracing::info!(pid, path = %exe.display(), "started updated Volvid");
+            return Ok(());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                remove_file_force(&ready);
+                bail!("updated Volvid exited before becoming ready ({status})");
+            }
+            Ok(None) => {}
+            Err(err) => {
+                remove_file_force(&ready);
+                bail!("could not check the updated Volvid process: {err}");
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            remove_file_force(&ready);
+            bail!("updated Volvid did not become ready within {READY_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    tracing::info!(pid, path = %exe.display(), "started updated Volvid");
-    Ok(())
+}
+
+fn ready_path(exe: &Path) -> PathBuf {
+    exe.with_file_name(".volvid-update-ready")
 }
 
 /// Removes temporary files left by the updater in the executable directory.
@@ -696,6 +783,7 @@ pub fn cleanup_stale_update_files() {
         } else if file_name.starts_with(&update_prefix)
             || file_name == name_new
             || file_name == stem_new
+            || file_name == ".volvid-update-ready"
             || file_name.starts_with(".volvid-download-")
         {
             older_than(&path, TEMP_FILE_AGE)
@@ -824,7 +912,6 @@ mod tests {
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         let old = old_path(&exe, std::process::id());
         assert!(old.is_file());
-
         rollback_at(&exe, &old, &failed_path(&exe, std::process::id())).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
         assert!(!old.exists());

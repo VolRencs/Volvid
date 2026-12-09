@@ -17,7 +17,6 @@ pub fn home(
     let missing =
         !app.controller.state.deps_checking && app.controller.state.deps.missing_required();
     let checking = app.controller.state.deps_checking;
-    let url_error = app.controller.state.url_error.clone();
     let folder = app.controller.state.downloads_dir.clone();
     let history: Vec<_> = app
         .controller
@@ -29,6 +28,7 @@ pub fn home(
         .cloned()
         .collect();
     let url_field = app.url_field(window, cx, &p);
+    let url_error = app.controller.state.url_error.clone();
     let analyze = theme::primary_button("home-analyze", s.analyze, &p).on_click(cx.listener(
         |this, _, window, cx| {
             this.sync_url(cx);

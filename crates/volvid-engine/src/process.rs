@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use process_wrap::tokio::*;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use volvid_core::truncate_utf8;
@@ -14,6 +14,7 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const STDOUT_LIMIT: usize = 64 << 20;
 const STDERR_LIMIT: usize = 8 << 10;
+const MAX_LINE_BYTES: usize = 16 << 20;
 
 #[derive(Clone, Debug)]
 pub struct ProcessLine {
@@ -73,7 +74,7 @@ impl HideConsole for std::process::Command {
 impl HideConsole for CommandWrap {
     fn hide_console(&mut self) -> &mut Self {
         #[cfg(windows)]
-        self.wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW));
+        self.wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW.0));
         self
     }
 }
@@ -116,10 +117,25 @@ pub async fn run_lines<F>(
     args: &[String],
     timeout: Option<Duration>,
     cancel: Option<CancellationToken>,
+    on_line: F,
+) -> Result<std::process::ExitStatus, ProcessError>
+where
+    F: FnMut(ProcessLine),
+{
+    run_lines_with_pid(program, args, timeout, cancel, |_| {}, on_line).await
+}
+
+pub async fn run_lines_with_pid<F, S>(
+    program: impl AsRef<OsStr>,
+    args: &[String],
+    timeout: Option<Duration>,
+    cancel: Option<CancellationToken>,
+    on_spawn: S,
     mut on_line: F,
 ) -> Result<std::process::ExitStatus, ProcessError>
 where
     F: FnMut(ProcessLine),
+    S: FnOnce(u32),
 {
     let program_display = program.as_ref().to_string_lossy().into_owned();
     let mut command = command_wrap(program, args);
@@ -128,6 +144,9 @@ where
         program: program_display,
         source,
     })?;
+    if let Some(pid) = child.id() {
+        on_spawn(pid);
+    }
 
     let stdout = child.stdout().take();
     let stderr = child.stderr().take();
@@ -195,8 +214,30 @@ where
     let mut buffer = Vec::new();
     loop {
         buffer.clear();
-        match reader.read_until(b'\n', &mut buffer).await {
+        let read = {
+            let mut limited = (&mut reader).take((MAX_LINE_BYTES + 1) as u64);
+            limited.read_until(b'\n', &mut buffer).await
+        };
+        match read {
             Ok(0) | Err(_) => break,
+            Ok(_) if buffer.len() > MAX_LINE_BYTES => {
+                // Drain the rest of the oversized line without growing memory
+                // arbitrarily; a runaway child must not OOM the app.
+                let mut discard = Vec::new();
+                loop {
+                    discard.clear();
+                    let read = {
+                        let mut limited = (&mut reader).take((MAX_LINE_BYTES + 1) as u64);
+                        limited.read_until(b'\n', &mut discard).await
+                    };
+                    match read {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if discard.last() == Some(&b'\n') => break,
+                        Ok(_) => {}
+                    }
+                }
+                tracing::warn!(stdout, "dropped an oversized process output line");
+            }
             Ok(_) => {
                 while buffer
                     .last()

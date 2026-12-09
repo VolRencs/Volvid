@@ -371,7 +371,8 @@ fn dependency_row(
     let busy = installing.is_some();
     let installing_this = installing == Some(dep.key.as_str());
     let needs_install = dep.downloadable
-        && (!dep.available || dep.source == volvid_core::DependencySource::Managed);
+        && (!dep.available
+            || (dep.source == volvid_core::DependencySource::Managed && dep.update_available));
     let mut row = div()
         .id(SharedString::from(format!("dep-{}", dep.key)))
         .flex()
@@ -399,13 +400,42 @@ fn dependency_row(
                     p.card_hover,
                 ))
                 .child(theme::muted(
-                    if dep.version.is_empty() {
-                        s.dep_missing.to_owned()
-                    } else {
-                        dep.version.clone()
-                    },
+                    format!(
+                        "{}: {}",
+                        s.installed_version,
+                        if dep.version.is_empty() {
+                            s.dep_missing
+                        } else {
+                            &dep.version
+                        }
+                    ),
                     p,
                 ))
+                .when(
+                    !dep.latest_version.is_empty() || !dep.latest_build.is_empty(),
+                    |this| {
+                        this.child(theme::muted(
+                            format!(
+                                "{}: {}",
+                                s.available_version,
+                                if dep.latest_version.is_empty() {
+                                    &dep.latest_build
+                                } else {
+                                    &dep.latest_version
+                                }
+                            ),
+                            p,
+                        ))
+                    },
+                )
+                .when(
+                    dep.available && dep.downloadable && !dep.update_available,
+                    |this| this.child(theme::badge(s.up_to_date, p.success, p.card_hover)),
+                )
+                .when(
+                    dep.available && dep.downloadable && dep.update_available,
+                    |this| this.child(theme::badge(s.update_available, p.warning, p.card_hover)),
+                )
                 .child(div().flex_1())
                 .child(theme::badge(
                     match dep.source {
@@ -416,6 +446,15 @@ fn dependency_row(
                     p.muted,
                     p.card_hover,
                 ))
+                .when(!dep.check_error.is_empty(), |this| {
+                    this.child(
+                        theme::body(
+                            format!("{}: {}", s.version_check_failed, dep.check_error),
+                            p,
+                        )
+                        .text_color(p.warning),
+                    )
+                })
                 .when(installing_this, |this| {
                     this.child(
                         theme::ghost_button(

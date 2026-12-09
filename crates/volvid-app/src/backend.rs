@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,6 +34,7 @@ pub struct Backend {
     sink: EventSink,
     rx: Mutex<mpsc::UnboundedReceiver<AppEvent>>,
     cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    download_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     metadata_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
     search_cancel: Arc<Mutex<Option<CancellationToken>>>,
     install_cancel: Arc<Mutex<Option<CancellationToken>>>,
@@ -40,6 +42,10 @@ pub struct Backend {
     update_cancel: CancellationToken,
     update_download_cancel: Arc<Mutex<Option<CancellationToken>>>,
     config_save_lock: Arc<tokio::sync::Mutex<()>>,
+    config_generation: Arc<AtomicU64>,
+    history_save_lock: Arc<tokio::sync::Mutex<()>>,
+    history_generation: Arc<AtomicU64>,
+    deps_generation: Arc<AtomicU64>,
 }
 
 impl Backend {
@@ -59,6 +65,7 @@ impl Backend {
             sink: EventSink { tx },
             rx: Mutex::new(rx),
             cancels: Arc::new(Mutex::new(HashMap::new())),
+            download_tasks: Arc::new(Mutex::new(Vec::new())),
             metadata_cancels: Arc::new(Mutex::new(HashMap::new())),
             search_cancel: Arc::new(Mutex::new(None)),
             install_cancel: Arc::new(Mutex::new(None)),
@@ -66,6 +73,10 @@ impl Backend {
             update_cancel: update_cancel.clone(),
             update_download_cancel: Arc::new(Mutex::new(None)),
             config_save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_generation: Arc::new(AtomicU64::new(0)),
+            history_save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            history_generation: Arc::new(AtomicU64::new(0)),
+            deps_generation: Arc::new(AtomicU64::new(0)),
         };
         backend.spawn_update_worker(update_rx, update_cancel);
         Ok(backend)
@@ -94,19 +105,29 @@ impl Backend {
     }
 
     pub fn startup(&self) {
-        self.refresh_deps();
+        self.refresh_deps(false);
         self.request_update_check(false);
     }
 
-    pub fn refresh_deps(&self) {
+    pub fn refresh_deps(&self, force_latest: bool) {
         let engine = self.engine.clone();
         let sink = self.sink.clone();
+        let generation = self.deps_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation_state = self.deps_generation.clone();
         self.runtime.spawn(async move {
-            engine.invalidate_caches();
+            engine.invalidate_caches().await;
             let deps = engine.check_deps().await;
+            if generation != generation_state.load(Ordering::SeqCst) {
+                return;
+            }
             sink.send(AppEvent::Deps(deps.clone()));
             let enriched = engine.enrich_deps(deps, None).await;
-            sink.send(AppEvent::DepsEnriched(enriched));
+            let enriched = engine
+                .enrich_latest_versions(enriched, force_latest, None)
+                .await;
+            if generation == generation_state.load(Ordering::SeqCst) {
+                sink.send(AppEvent::DepsEnriched(enriched));
+            }
         });
     }
 
@@ -349,7 +370,7 @@ impl Backend {
         let engine = self.engine.clone();
         let sink = self.sink.clone();
         let cancels = self.cancels.clone();
-        self.runtime.spawn(async move {
+        let task = self.runtime.spawn(async move {
             let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<DlUpdate>();
             let task_cancel = cancel.clone();
             let engine_task = tokio::spawn(async move {
@@ -382,6 +403,10 @@ impl Backend {
                 result,
             });
         });
+        if let Ok(mut tasks) = self.download_tasks.lock() {
+            tasks.retain(|handle| !handle.is_finished());
+            tasks.push(task);
+        }
     }
 
     pub fn is_job_running(&self, job_id: u64) -> bool {
@@ -541,8 +566,13 @@ impl Backend {
         let engine = self.engine.clone();
         let sink = self.sink.clone();
         let lock = self.config_save_lock.clone();
+        let generation = self.config_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation_state = self.config_generation.clone();
         self.runtime.spawn(async move {
             let _guard = lock.lock().await;
+            if generation != generation_state.load(Ordering::SeqCst) {
+                return;
+            }
             let result = tokio::task::spawn_blocking(move || {
                 engine.save_config(&config).map_err(|err| err.to_string())
             })
@@ -556,9 +586,20 @@ impl Backend {
     pub fn save_history_async(&self, history: Vec<HistoryItem>) {
         let paths = self.paths().clone();
         let sink = self.sink.clone();
-        self.runtime.spawn_blocking(move || {
-            let result =
-                crate::history::save_history(&paths, &history).map_err(|err| err.to_string());
+        let lock = self.history_save_lock.clone();
+        let generation = self.history_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation_state = self.history_generation.clone();
+        self.runtime.spawn(async move {
+            let _guard = lock.lock().await;
+            if generation != generation_state.load(Ordering::SeqCst) {
+                return;
+            }
+            let result = tokio::task::spawn_blocking(move || {
+                crate::history::save_history(&paths, &history).map_err(|err| err.to_string())
+            })
+            .await
+            .map_err(|err| err.to_string())
+            .and_then(|result| result);
             sink.send(AppEvent::HistorySaved(result));
         });
     }
@@ -566,8 +607,20 @@ impl Backend {
     pub fn clear_history_async(&self) {
         let paths = self.paths().clone();
         let sink = self.sink.clone();
-        self.runtime.spawn_blocking(move || {
-            let result = crate::history::clear_history(&paths).map_err(|err| err.to_string());
+        let lock = self.history_save_lock.clone();
+        let generation = self.history_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation_state = self.history_generation.clone();
+        self.runtime.spawn(async move {
+            let _guard = lock.lock().await;
+            if generation != generation_state.load(Ordering::SeqCst) {
+                return;
+            }
+            let result = tokio::task::spawn_blocking(move || {
+                crate::history::clear_history(&paths).map_err(|err| err.to_string())
+            })
+            .await
+            .map_err(|err| err.to_string())
+            .and_then(|result| result);
             sink.send(AppEvent::HistorySaved(result));
         });
     }
@@ -588,8 +641,24 @@ impl Backend {
         {
             cancel.cancel();
         }
-        self.runtime.block_on(async {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        });
+        let tasks = self
+            .download_tasks
+            .lock()
+            .map(|mut tasks| std::mem::take(&mut *tasks))
+            .unwrap_or_default();
+        if !tasks.is_empty() {
+            self.runtime.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    for task in tasks {
+                        let _ = task.await;
+                    }
+                })
+                .await;
+            });
+        } else {
+            self.runtime.block_on(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+        }
     }
 }

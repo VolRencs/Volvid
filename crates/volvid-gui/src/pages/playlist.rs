@@ -17,6 +17,7 @@ pub fn playlist(
 ) -> impl IntoElement {
     let p = *p;
     let s = app.s();
+    let locale = app.controller.state.locale;
     let range_error = app.controller.state.range_error.clone();
     if app.controller.state.playlist_loading {
         return div()
@@ -222,7 +223,7 @@ pub fn playlist(
                             if total == total_all {
                                 format!(
                                     "{}  ·  {}",
-                                    s.videos_count.replace("%d", &total_all.to_string()),
+                                    volvid_i18n::format_videos(total_all, locale),
                                     s.selected_count
                                         .replacen("%d", &selected.to_string(), 1)
                                         .replacen("%d", &total_all.to_string(), 1)
@@ -230,7 +231,7 @@ pub fn playlist(
                             } else {
                                 format!(
                                     "{}  ·  {} / {}  ·  {}",
-                                    s.videos_count.replace("%d", &total_all.to_string()),
+                                    volvid_i18n::format_videos(total_all, locale),
                                     total,
                                     total_all,
                                     s.selected_count
@@ -403,10 +404,9 @@ fn playlist_scrollbar(app: &mut VolvidApp, p: &Palette, cx: &mut Context<VolvidA
                                     return;
                                 };
                                 let list_top = thumb_bounds.origin.y - top;
-                                let percentage = ((ev.position.y - list_top - drag.y
-                                    + thumb_height / 2.0)
-                                    / viewport)
-                                    .clamp(0., 1.);
+                                let track = (viewport - thumb_height).max(px(1.));
+                                let percentage =
+                                    ((ev.position.y - list_top - drag.y) / track).clamp(0., 1.);
                                 scroll_handle.set_offset(point(px(0.), -(max_scroll * percentage)));
                                 cx.notify(entity.entity_id());
                             });

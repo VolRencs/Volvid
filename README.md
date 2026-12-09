@@ -6,7 +6,7 @@
 
 **A fast, modern YouTube downloader for the desktop — built with Rust and GPUI.**
 
-[![Rust](https://img.shields.io/badge/Rust-1.99.1%2B-000000?style=flat-square&logo=rust)](rust-toolchain.toml)
+[![Rust](https://img.shields.io/badge/Rust-1.100.1%2B-000000?style=flat-square&logo=rust)](rust-toolchain.toml)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20Wayland-5CC8E8?style=flat-square)](#platforms)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 
@@ -32,16 +32,17 @@ been removed; the new app is a native GPU-rendered desktop application.
 - **Video preview** — YouTube thumbnails are fetched and shown on the download screen.
 - **Quality scan** — real heights, availability and estimated sizes from `ytrust`.
 - **Formats** — Original MP4, H.264, H.265, VP9, AV1, MKV copy; MP3 320/192, M4A, Opus, FLAC.
-- **Fallbacks** — ytrust retries blocked adaptive streams with a muxed format and Volvid shows the fallback in the queue.
+- **Quality fallbacks** — if a requested quality is unavailable, Volvid retries the next lower format chain and shows it in the queue.
 - **Playlists** — virtualized list, filter, select all/none, manual ranges and parallel workers.
 - **Tracks** — dubbed audio languages and subtitles embedded into MP4/MKV containers (WebM keeps sidecar files).
 - **Fragments** — `1:00-2:30`, `1:00-`, `1:00+`, and timestamps from the URL.
 - **Dependency manager** — detects and installs managed ytrust, ffmpeg and node.
 - **Browser cookies** — auto-detects Firefox, Chrome, Chromium, Brave, Vivaldi and Opera profiles.
 - **Self-update** — manifest-based release check with SHA-256 verification, atomic replacement and rollback.
-- **Parallel downloads** — four range connections per file through ytrust 1.3.
+- **Parallel downloads** — four range connections per file through ytrust 1.6.
+- **Version checks** — the dependency manager shows installed and latest available versions and only downloads when an update exists.
 - **Download queue** — queued/active/paused jobs, progress, speed, ETA, pause/resume and session history.
-- **Clean cancellation** — stopping a download removes its `.part` and temporary files.
+- **Clean cancellation** — stopping a download removes `.part` state, intermediate streams and temporary files while preserving existing user files.
 - **English / Russian** — switch language instantly from the UI.
 - **Wayland-native Linux** — no X11 build; XWayland is not used.
 
@@ -49,10 +50,10 @@ been removed; the new app is a native GPU-rendered desktop application.
 
 ### Requirements
 
-- **Rust 1.99.1+** for building from source.
-- `ytrust` 1.3.0+ (1.x series) and `ffmpeg` are required at runtime. Volvid can
+- **Rust 1.100.1+** for building from source.
+- `ytrust` 1.6.0+ (1.x series) and `ffmpeg` are required at runtime. Volvid can
   install managed copies from the dependency screen if they are missing. `node`
-  20+ is optional and is used to solve YouTube JavaScript challenges for
+  26+ is optional and is used to solve YouTube JavaScript challenges for
   ciphered formats.
 
 ### Build and run

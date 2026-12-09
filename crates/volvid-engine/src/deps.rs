@@ -11,14 +11,14 @@ use crate::cookies::detect_browser_cookies;
 use crate::paths::{AppPaths, clean_abs};
 use crate::process::command_output;
 
-/// The app relies on ytrust 1.3.0 parallel range downloads, tv_samsung client
-/// support, cold-CDN retries, adaptive-stream fallback, cookie scoping and
-/// progress JSON fields, so older builds are rejected instead of silently
-/// producing incomplete or slower downloads.
-pub const YTRUST_MIN_VERSION: &str = "1.3.0";
+/// The app relies on ytrust 1.6.0 parallel range downloads, tv_samsung client
+/// support, cookie scoping, progress JSON fields and the Node 26 challenge
+/// solver, so older builds are rejected instead of silently producing
+/// incomplete or slower downloads.
+pub const YTRUST_MIN_VERSION: &str = "1.6.0";
 /// Automatic installs must not cross a breaking major release.
 pub const YTRUST_MAX_MAJOR: u64 = 1;
-pub const MIN_NODE_MAJOR: u32 = 20;
+pub const MIN_NODE_MAJOR: u32 = 26;
 /// ytrust defaults to 500 entries; Volvid expects complete playlists.
 pub const PLAYLIST_LIMIT: u64 = 100_000;
 
@@ -174,8 +174,8 @@ pub async fn enrich_deps(
         deps.ytrust.path.clear();
     }
 
-    // A system Node older than 20 cannot solve ciphered formats. Prefer a
-    // managed Node 20+ build when one is already installed.
+    // A system Node older than 26 cannot solve ciphered formats. Prefer a
+    // managed Node 26+ build when one is already installed.
     if node_major(&deps.node.version).is_none_or(|major| major < MIN_NODE_MAJOR)
         && deps.node.source == DependencySource::System
     {
@@ -227,7 +227,7 @@ pub fn ytrust_version_supported(version: &str) -> bool {
     version >= minimum && version.major <= YTRUST_MAX_MAJOR
 }
 
-fn node_major(version: &str) -> Option<u32> {
+pub(crate) fn node_major(version: &str) -> Option<u32> {
     version
         .trim()
         .trim_start_matches('v')
@@ -337,6 +337,12 @@ pub fn ytrust_base_args(deps: &CheckDepsResult) -> Vec<String> {
     if deps.runtime.status == STATUS_ACTIVE && !deps.runtime.path.trim().is_empty() {
         args.push("--js-runtimes".to_owned());
         args.push(format!("node:{}", deps.runtime.path.trim()));
+    } else {
+        // ytrust 1.6 requires Node 26. Without an explicit runtime it may
+        // auto-detect an unsupported system Node and fail challenge solving.
+        // Prefer ytrust's JSLess client path instead.
+        args.push("--js-runtimes".to_owned());
+        args.push("none".to_owned());
     }
     args
 }
@@ -395,16 +401,16 @@ mod tests {
 
     #[test]
     fn parses_ytrust_version() {
-        assert_eq!(parse_version("ytrust 1.3.0", &["--version"]), "1.3.0");
+        assert_eq!(parse_version("ytrust 1.6.0", &["--version"]), "1.6.0");
     }
 
     #[test]
     fn rejects_old_and_future_ytrust_majors() {
-        assert!(ytrust_version_supported("1.3.0"));
+        assert!(ytrust_version_supported("1.6.0"));
         assert!(ytrust_version_supported("1.7.3"));
+        assert!(!ytrust_version_supported("1.5.1"));
         assert!(!ytrust_version_supported("1.2.3"));
         assert!(!ytrust_version_supported("1.1.2"));
-        assert!(!ytrust_version_supported("1.1.1"));
         assert!(!ytrust_version_supported("1.0.1"));
         assert!(!ytrust_version_supported("0.4.3"));
         assert!(!ytrust_version_supported("2.0.0"));
@@ -412,7 +418,8 @@ mod tests {
     }
 
     #[test]
-    fn requires_node_20_for_js_challenges() {
+    fn requires_node_26_for_js_challenges() {
+        assert_eq!(node_major("v26.14.0"), Some(26));
         assert_eq!(node_major("v26.13.1"), Some(26));
         assert_eq!(node_major("20.0.0"), Some(20));
         assert_eq!(node_major("v18.19.0"), Some(18));
@@ -427,6 +434,8 @@ mod tests {
         let args = ytrust_base_args(&deps);
         assert!(args.iter().any(|arg| arg == "--cookies-from-browser"));
         assert!(!args.iter().any(|arg| arg == "--ignore-config"));
+        let runtime = args.iter().position(|arg| arg == "--js-runtimes").unwrap();
+        assert_eq!(args.get(runtime + 1).map(String::as_str), Some("none"));
         let encoding = args.iter().position(|arg| arg == "--encoding").unwrap();
         assert_eq!(args.get(encoding + 1).map(String::as_str), Some("utf-8"));
     }

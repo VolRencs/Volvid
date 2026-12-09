@@ -2,7 +2,7 @@ use volvid_core::{CheckDepsResult, DownloadMode, DownloadRequest, OutputProfile}
 
 use crate::deps::ytrust_command_args;
 
-/// Parallel range connections per direct HTTP download (ytrust 1.3.0+).
+/// Parallel range connections per direct HTTP download (ytrust 1.6.0+).
 pub const YTRUST_DOWNLOAD_CONNECTIONS: u32 = 4;
 
 pub fn stream_protocol_args() -> Vec<String> {
@@ -20,7 +20,7 @@ pub fn build_download_args(
 ) -> Vec<String> {
     let mut base = stream_protocol_args();
     base.extend(mode_args(&req.profile, format));
-    base.extend(reliability_args(req));
+    base.extend(reliability_args());
     base.push("-P".to_owned());
     base.push(output_dir.to_string_lossy().into_owned());
     base.push("-o".to_owned());
@@ -45,13 +45,16 @@ fn mode_args(profile: &OutputProfile, format: &str) -> Vec<String> {
                 .collect();
             let format = if langs.is_empty() {
                 "bestaudio/best".to_owned()
+            } else if langs.len() == 1 {
+                format!("bestaudio[language={}]/bestaudio/best", langs[0])
             } else {
-                let legs = langs
+                // A fallback to a single `bestaudio` would silently produce
+                // fewer files than requested languages.
+                langs
                     .iter()
                     .map(|lang| format!("bestaudio[language={lang}]"))
                     .collect::<Vec<_>>()
-                    .join("+");
-                format!("{legs}/bestaudio/best")
+                    .join("+")
             };
             let mut args = vec!["-f".to_owned(), format, "--extract-audio".to_owned()];
             if !profile.audio_format.trim().is_empty() {
@@ -83,7 +86,13 @@ fn mode_args(profile: &OutputProfile, format: &str) -> Vec<String> {
                 args.push("--merge-output-format".to_owned());
                 args.push(container.to_owned());
             }
-            if profile.audio_langs.len() > 1 {
+            if profile
+                .audio_langs
+                .iter()
+                .filter(|lang| !lang.trim().is_empty())
+                .count()
+                > 1
+            {
                 args.push("--audio-multistreams".to_owned());
             }
             args.extend(subtitle_args(profile));
@@ -107,7 +116,17 @@ fn apply_audio_track_selector(format: &str, profile: &OutputProfile) -> String {
         .map(|lang| format!("bestaudio[language={lang}]"))
         .collect::<Vec<_>>()
         .join("+");
-    format.replace("bestaudio", &legs)
+    let selected = format.replace("bestaudio", &legs);
+    if langs.len() > 1 {
+        // Falling back to a muxed stream would drop the additional languages
+        // and make language retagging label the wrong track.
+        selected
+            .split_once('/')
+            .map(|(primary, _)| primary.to_owned())
+            .unwrap_or(selected)
+    } else {
+        selected
+    }
 }
 
 fn subtitle_args(profile: &OutputProfile) -> Vec<String> {
@@ -152,7 +171,7 @@ fn fragment_section_arg(fragment: &volvid_core::DownloadFragment) -> Option<Stri
     Some(format!("*{start}-{end}"))
 }
 
-fn reliability_args(_req: &DownloadRequest) -> Vec<String> {
+fn reliability_args() -> Vec<String> {
     vec![
         "--concurrent-fragments".to_owned(),
         YTRUST_DOWNLOAD_CONNECTIONS.to_string(),
@@ -241,7 +260,7 @@ mod tests {
         ] {
             assert!(
                 !args.iter().any(|arg| arg == noop),
-                "{noop} is a no-op in ytrust 1.3"
+                "{noop} is a no-op in ytrust 1.6"
             );
         }
     }
@@ -281,7 +300,7 @@ mod tests {
         };
         assert_eq!(
             apply_audio_track_selector("bestvideo+bestaudio/best", &profile),
-            "bestvideo+bestaudio[language=en]+bestaudio[language=de]/best"
+            "bestvideo+bestaudio[language=en]+bestaudio[language=de]"
         );
     }
 
@@ -308,6 +327,7 @@ mod tests {
             .unwrap_or_default();
         assert!(format.contains("bestaudio[language=en]"));
         assert!(format.contains("bestaudio[language=de]"));
+        assert!(!format.contains("/bestaudio"));
     }
 
     #[test]
