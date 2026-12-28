@@ -4,7 +4,7 @@ use gpui::{Context, SharedString, Window, div, prelude::*, px};
 
 use super::components::segment;
 use crate::app::VolvidApp;
-use crate::theme::{self, Palette};
+use crate::theme::{self, ButtonKind, Palette};
 
 pub fn settings(
     app: &mut VolvidApp,
@@ -34,15 +34,25 @@ pub fn settings(
         .h_full()
         .overflow_y_scroll()
         .scrollbar_width(px(8.))
-        .pb_5()
-        .child(theme::title(s.settings_title, &p));
+        .pb_6()
+        .child(theme::page_header(
+            s.settings_title,
+            Some(s.settings_subtitle.to_owned()),
+            &p,
+        ));
 
     page = page.child(
         theme::card(&p)
             .flex()
             .flex_col()
-            .gap_4()
-            .child(theme::section_title(s.appearance, &p))
+            .gap_3()
+            .child(theme::card_heading(
+                "icons/settings.svg",
+                s.appearance,
+                p.accent,
+                &p,
+            ))
+            .child(theme::divider(&p))
             .child(setting_row(
                 s.select_language,
                 div()
@@ -78,6 +88,7 @@ pub fn settings(
                 s.theme,
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         segment(
@@ -124,7 +135,13 @@ pub fn settings(
             .flex()
             .flex_col()
             .gap_3()
-            .child(theme::section_title(s.paths, &p))
+            .child(theme::card_heading(
+                "icons/folder.svg",
+                s.paths,
+                p.warning,
+                &p,
+            ))
+            .child(theme::divider(&p))
             .child(path_row(
                 "settings-downloads",
                 s.downloads_dir,
@@ -154,25 +171,40 @@ pub fn settings(
             )),
     );
 
-    let mut deps_card = theme::card(&p).flex().flex_col().gap_3().child(
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(theme::section_title(s.deps_title, &p))
-            .when(app.controller.state.deps_checking, |this| {
-                this.child(theme::loading(s.dep_checking, &p))
-            })
-            .child(div().flex_1())
-            .child(
-                theme::ghost_button("deps-refresh", s.dep_refresh, &p).on_click(cx.listener(
-                    |this, _, _, cx| {
+    let mut deps_card = theme::card(&p)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w(px(0.)).child(theme::card_heading(
+                    "icons/download.svg",
+                    s.deps_title,
+                    p.accent,
+                    &p,
+                )))
+                .when(app.controller.state.deps_checking, |this| {
+                    this.child(theme::loading(s.dep_checking, &p))
+                })
+                .child(
+                    theme::button_with_icon(
+                        "deps-refresh",
+                        "icons/refresh.svg",
+                        s.dep_refresh,
+                        ButtonKind::Ghost,
+                        true,
+                        &p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.controller.refresh_deps();
                         cx.notify();
-                    },
-                )),
-            ),
-    );
+                    })),
+                ),
+        )
+        .child(theme::divider(&p));
     let node_inactive = deps.runtime.status != volvid_core::STATUS_ACTIVE;
     for dep in deps.dependencies() {
         deps_card = deps_card.child(dependency_row(
@@ -204,81 +236,75 @@ pub fn settings(
         ));
     page = page.child(deps_card);
 
+    let mut version_row = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .child(theme::body(s.current_version, &p))
+        .child(theme::badge(
+            format!("v{}", app.controller.app_version()),
+            p.accent,
+        ))
+        .child(div().flex_1());
+    if checking {
+        version_row = version_row.child(theme::loading(s.checking, &p));
+    } else if let Some(update) = update {
+        let action = if app.controller.state.restart_pending {
+            s.restart_now
+        } else {
+            s.install_update
+        };
+        version_row = version_row
+            .child(theme::badge(
+                format!("{} {}", s.latest_version, update.latest),
+                p.warning,
+            ))
+            .child(
+                theme::button_with_icon(
+                    "settings-update",
+                    "icons/download.svg",
+                    action,
+                    ButtonKind::Primary,
+                    true,
+                    &p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.controller.state.update_modal = true;
+                    cx.notify();
+                })),
+            );
+    } else {
+        version_row = version_row.child(
+            theme::button_with_icon(
+                "settings-check",
+                "icons/refresh.svg",
+                s.check_now,
+                ButtonKind::Secondary,
+                true,
+                &p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.controller.check_updates();
+                cx.notify();
+            })),
+        );
+    }
+
     let mut about = theme::card(&p)
         .flex()
         .flex_col()
         .gap_3()
-        .child(theme::section_title(s.about, &p))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(theme::body(s.current_version, &p))
-                .child(theme::muted(app.controller.app_version(), &p)),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    theme::secondary_button("settings-history", s.clear_history, &p)
-                        .when(app.controller.state.history.is_empty(), |this| {
-                            this.opacity(0.45)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.controller.state.history.is_empty() {
-                                this.controller.clear_history();
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(div().flex_1()),
-        );
-    if checking {
-        about = about.child(theme::muted(s.checking, &p));
-    } else {
-        let has_update = update.is_some();
-        if let Some(update) = update {
-            let action = if app.controller.state.restart_pending {
-                s.restart_now
-            } else {
-                s.install_update
-            };
-            about = about.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(theme::badge(
-                        format!("{} {}", s.latest_version, update.latest),
-                        p.warning,
-                        p.card_hover,
-                    ))
-                    .child(
-                        theme::secondary_button("settings-update", action, &p).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.controller.state.update_modal = true;
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            );
-        }
-        if let Some(error) = update_error {
-            about = about.child(theme::notice("icons/alert.svg", error, p.danger));
-        }
-        if !has_update {
-            about = about.child(
-                theme::secondary_button("settings-check", s.check_now, &p).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.controller.check_updates();
-                        cx.notify();
-                    },
-                )),
-            );
-        }
+        .child(theme::card_heading(
+            "icons/info.svg",
+            s.about,
+            p.selection,
+            &p,
+        ))
+        .child(theme::divider(&p))
+        .child(version_row);
+    if let Some(error) = update_error {
+        about = about.child(theme::notice("icons/alert.svg", error, p.danger));
     }
     page.child(about)
 }
@@ -289,8 +315,13 @@ fn setting_row(label: &str, control: impl IntoElement, p: &Palette) -> impl Into
         .flex_wrap()
         .items_center()
         .gap_3()
-        .child(div().w(px(220.)).child(theme::body(label.to_owned(), p)))
-        .child(div().flex_1())
+        .py_1()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(160.))
+                .child(theme::body(label.to_owned(), p)),
+        )
         .child(control)
 }
 
@@ -310,14 +341,15 @@ fn path_row(
         .flex_wrap()
         .items_center()
         .gap_2()
-        .child(div().w(px(180.)).child(theme::body(label.to_owned(), p)))
+        .py_1()
+        .child(div().w(px(190.)).child(theme::body(label.to_owned(), p)))
         .child(
             div()
                 .flex_1()
                 .min_w(px(180.))
                 .truncate()
-                .p_2()
-                .rounded_md()
+                .p_3()
+                .rounded_lg()
                 .bg(p.card_alt)
                 .border_1()
                 .border_color(p.border)
@@ -327,9 +359,12 @@ fn path_row(
         );
     if !open_label.is_empty() {
         row = row.child(
-            theme::secondary_button(
+            theme::button_with_icon(
                 SharedString::from(format!("{id}-open")),
+                "icons/external.svg",
                 open_label.to_owned(),
+                ButtonKind::Secondary,
+                true,
                 p,
             )
             .on_click(cx.listener(move |this, _, _, _| {
@@ -339,9 +374,12 @@ fn path_row(
     }
     if let Some(label) = choose {
         row = row.child(
-            theme::secondary_button(
+            theme::button_with_icon(
                 SharedString::from(format!("{id}-choose")),
+                "icons/folder.svg",
                 label.to_owned(),
+                ButtonKind::Secondary,
+                true,
                 p,
             )
             .on_click(cx.listener(|this, _, _, _| this.controller.pick_folder())),
@@ -373,6 +411,46 @@ fn dependency_row(
     let needs_install = dep.downloadable
         && (!dep.available
             || (dep.source == volvid_core::DependencySource::Managed && dep.update_available));
+    let source_color = match dep.source {
+        volvid_core::DependencySource::System => p.muted,
+        volvid_core::DependencySource::Managed => p.selection,
+        volvid_core::DependencySource::Missing => p.danger,
+    };
+    let source_label = match dep.source {
+        volvid_core::DependencySource::System => s.dep_system,
+        volvid_core::DependencySource::Managed => s.dep_managed,
+        volvid_core::DependencySource::Missing => s.dep_missing,
+    };
+
+    let install_button = theme::button_with_icon(
+        SharedString::from(format!("dep-install-{}", dep.key)),
+        if dep.available {
+            "icons/refresh.svg"
+        } else {
+            "icons/download.svg"
+        },
+        if dep.available {
+            format!("{} {}", s.dep_update, dep.name)
+        } else {
+            format!("{} {}", s.dep_install, dep.name)
+        },
+        if dep.required && !dep.available {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Secondary
+        },
+        !busy,
+        p,
+    )
+    .when(!busy, |this| {
+        this.on_click(cx.listener(move |this, _, _, cx| {
+            if this.controller.state.installing_dep.is_none() {
+                this.controller.install_dependency(&key);
+            }
+            cx.notify();
+        }))
+    });
+
     let mut row = div()
         .id(SharedString::from(format!("dep-{}", dep.key)))
         .flex()
@@ -386,10 +464,11 @@ fn dependency_row(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(div().size(px(8.)).rounded_full().bg(color))
-                .child(theme::body(dep.name.clone(), p))
+                .child(theme::body(dep.name.clone(), p).font_weight(gpui::FontWeight::SEMIBOLD))
                 .child(theme::badge(
                     if dep.required {
                         s.dep_required
@@ -397,69 +476,17 @@ fn dependency_row(
                         s.dep_optional
                     },
                     p.muted,
-                    p.card_hover,
                 ))
-                .child(theme::muted(
-                    format!(
-                        "{}: {}",
-                        s.installed_version,
-                        if dep.version.is_empty() {
-                            s.dep_missing
-                        } else {
-                            &dep.version
-                        }
-                    ),
-                    p,
-                ))
-                .when(
-                    !dep.latest_version.is_empty() || !dep.latest_build.is_empty(),
-                    |this| {
-                        this.child(theme::muted(
-                            format!(
-                                "{}: {}",
-                                s.available_version,
-                                if dep.latest_version.is_empty() {
-                                    &dep.latest_build
-                                } else {
-                                    &dep.latest_version
-                                }
-                            ),
-                            p,
-                        ))
-                    },
-                )
-                .when(
-                    dep.available && dep.downloadable && !dep.update_available,
-                    |this| this.child(theme::badge(s.up_to_date, p.success, p.card_hover)),
-                )
-                .when(
-                    dep.available && dep.downloadable && dep.update_available,
-                    |this| this.child(theme::badge(s.update_available, p.warning, p.card_hover)),
-                )
+                .child(theme::badge(source_label, source_color))
                 .child(div().flex_1())
-                .child(theme::badge(
-                    match dep.source {
-                        volvid_core::DependencySource::System => s.dep_system,
-                        volvid_core::DependencySource::Managed => s.dep_managed,
-                        volvid_core::DependencySource::Missing => s.dep_missing,
-                    },
-                    p.muted,
-                    p.card_hover,
-                ))
-                .when(!dep.check_error.is_empty(), |this| {
-                    this.child(
-                        theme::body(
-                            format!("{}: {}", s.version_check_failed, dep.check_error),
-                            p,
-                        )
-                        .text_color(p.warning),
-                    )
-                })
                 .when(installing_this, |this| {
                     this.child(
-                        theme::ghost_button(
+                        theme::button_with_icon(
                             SharedString::from(format!("dep-cancel-{}", dep.key)),
+                            "icons/close.svg",
                             s.cancel,
+                            ButtonKind::Ghost,
+                            true,
                             p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -470,37 +497,75 @@ fn dependency_row(
                 })
                 .when(
                     !installing_this && (needs_install || runtime_needs_install),
+                    |this| this.child(install_button),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(theme::meta(
+                    format!(
+                        "{}: {}",
+                        s.installed_version,
+                        if dep.version.is_empty() {
+                            s.dep_missing
+                        } else {
+                            dep.version.as_str()
+                        }
+                    ),
+                    p,
+                ))
+                .when(
+                    !dep.latest_version.is_empty() || !dep.latest_build.is_empty(),
                     |this| {
-                        this.child(
-                            theme::secondary_button(
-                                SharedString::from(format!("dep-install-{}", dep.key)),
-                                if dep.available {
-                                    format!("{} {}", s.dep_update, dep.name)
+                        this.child(theme::meta(
+                            format!(
+                                "{}: {}",
+                                s.available_version,
+                                if dep.latest_version.is_empty() {
+                                    dep.latest_build.as_str()
                                 } else {
-                                    format!("{} {}", s.dep_install, dep.name)
-                                },
-                                p,
-                            )
-                            .when(busy, |this| this.opacity(0.5))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if this.controller.state.installing_dep.is_none() {
-                                        this.controller.install_dependency(&key);
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                        )
+                                    dep.latest_version.as_str()
+                                }
+                            ),
+                            p,
+                        ))
                     },
+                )
+                .when(
+                    dep.available && dep.downloadable && !dep.update_available,
+                    |this| this.child(theme::badge(s.up_to_date, p.success)),
+                )
+                .when(
+                    dep.available && dep.downloadable && dep.update_available,
+                    |this| this.child(theme::badge(s.update_available, p.warning)),
                 ),
         );
-    if installing == Some(dep.key.as_str())
-        && let Some(progress) = progress
-    {
+    if !dep.check_error.is_empty() {
+        row = row.child(
+            div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .child(theme::icon("icons/alert.svg", 14., p.warning))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(p.warning)
+                        .child(format!("{}: {}", s.version_check_failed, dep.check_error)),
+                ),
+        );
+    }
+    if installing_this && let Some(progress) = progress {
         row = row
             .child(theme::progress_bar(p, (progress.pct / 100.0) as f32, 6.))
-            .child(theme::muted(
-                format!("{:.1}%  {}", progress.pct, progress.speed),
+            .child(theme::meta(
+                format!("{:.1}%  ·  {}", progress.pct, progress.speed),
                 p,
             ));
     }
@@ -518,26 +583,33 @@ fn access_row(
     let active = status == volvid_core::STATUS_ACTIVE;
     div()
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap_2()
+        .gap_3()
+        .p_3()
+        .rounded_lg()
+        .bg(p.card_alt)
+        .border_1()
+        .border_color(p.border)
         .child(
             div()
                 .size(px(8.))
                 .rounded_full()
                 .bg(if active { p.success } else { p.muted }),
         )
-        .child(theme::body(label.to_owned(), p))
-        .child(theme::muted(detail.to_owned(), p))
+        .child(theme::body(label.to_owned(), p).font_weight(gpui::FontWeight::SEMIBOLD))
+        .when(!detail.is_empty(), |this| {
+            this.child(theme::meta(detail.to_owned(), p))
+        })
         .child(div().flex_1())
         .child(theme::badge(
             match status {
-                volvid_core::STATUS_ACTIVE => s.status_active.to_owned(),
-                volvid_core::STATUS_NOT_FOUND => s.status_not_found.to_owned(),
-                volvid_core::STATUS_NO_PROFILE => s.status_no_profile.to_owned(),
-                other => other.to_owned(),
+                volvid_core::STATUS_ACTIVE => s.status_active,
+                volvid_core::STATUS_NOT_FOUND => s.status_not_found,
+                volvid_core::STATUS_NO_PROFILE => s.status_no_profile,
+                other => other,
             },
             if active { p.success } else { p.muted },
-            p.card_hover,
         ))
 }
 

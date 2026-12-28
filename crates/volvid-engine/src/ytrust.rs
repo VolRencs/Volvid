@@ -240,6 +240,7 @@ pub fn quality_choices_from_probe(probe: &MediaProbe) -> Result<Vec<QualityChoic
 pub async fn resolve_quality_choices(
     deps: &CheckDepsResult,
     urls: &[String],
+    known_probe: Option<(&str, &MediaProbe)>,
     cancel: Option<CancellationToken>,
 ) -> Result<Vec<QualityChoice>> {
     let mut unique = Vec::new();
@@ -256,13 +257,18 @@ pub async fn resolve_quality_choices(
         return Ok(default_quality_choices());
     }
 
+    let known = known_probe.map(|(url, probe)| (normalize_probe_url(url), probe.clone()));
     let scans = stream::iter(unique.into_iter().map(|url| {
         let cancel = cancel.clone();
         let deps = deps.clone();
+        let known = known.clone();
         async move {
             let target = parse_target(&url)?;
             let probe_url = target.download_url(true);
-            let probe = probe_media(&deps, &probe_url, cancel).await?;
+            let probe = match known {
+                Some((known_url, probe)) if known_url == probe_url => probe,
+                _ => probe_media(&deps, &probe_url, cancel).await?,
+            };
             video_quality_info(&probe)
         }
     }))
@@ -290,6 +296,12 @@ pub async fn resolve_quality_choices(
         bail!("quality scan: no formats found");
     }
     Ok(build_choices(&videos))
+}
+
+fn normalize_probe_url(url: &str) -> String {
+    parse_target(url)
+        .map(|target| target.download_url(true))
+        .unwrap_or_else(|_| url.trim().to_owned())
 }
 
 #[derive(Clone, Debug, Default)]

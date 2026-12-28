@@ -12,7 +12,7 @@ mod theme;
 use std::borrow::Cow;
 
 use gpui::{
-    App, AppContext, Application, AssetSource, Bounds, SharedString, WindowBounds, WindowOptions,
+    App, AppContext, AssetSource, Bounds, SharedString, WindowBounds, WindowOptions, prelude::*,
     px, size,
 };
 use volvid_app::{Controller, Route};
@@ -35,22 +35,29 @@ impl AssetSource for Assets {
             "icons/alert.svg" => asset!("icons/alert.svg"),
             "icons/arrow-left.svg" => asset!("icons/arrow-left.svg"),
             "icons/check.svg" => asset!("icons/check.svg"),
+            "icons/clock.svg" => asset!("icons/clock.svg"),
             "icons/close.svg" => asset!("icons/close.svg"),
             "icons/download.svg" => asset!("icons/download.svg"),
+            "icons/external.svg" => asset!("icons/external.svg"),
+            "icons/film.svg" => asset!("icons/film.svg"),
             "icons/folder.svg" => asset!("icons/folder.svg"),
             "icons/history.svg" => asset!("icons/history.svg"),
+            "icons/image.svg" => asset!("icons/image.svg"),
             "icons/info.svg" => asset!("icons/info.svg"),
             "icons/link.svg" => asset!("icons/link.svg"),
+            "icons/music.svg" => asset!("icons/music.svg"),
             "icons/new-download.svg" => asset!("icons/new-download.svg"),
             "icons/pause.svg" => asset!("icons/pause.svg"),
             "icons/play.svg" => asset!("icons/play.svg"),
             "icons/queue.svg" => asset!("icons/queue.svg"),
             "icons/refresh.svg" => asset!("icons/refresh.svg"),
+            "icons/scissors.svg" => asset!("icons/scissors.svg"),
             "icons/search.svg" => asset!("icons/search.svg"),
             "icons/settings.svg" => asset!("icons/settings.svg"),
-            "icons/volvid-logo.svg" => asset!("icons/volvid-logo.svg"),
-            "icons/volvid-logo-light.svg" => asset!("icons/volvid-logo-light.svg"),
-            "icons/volvid-256.png" => asset!("icons/volvid-256.png"),
+            "icons/trash.svg" => asset!("icons/trash.svg"),
+            "icons/volvid-logo-vol.svg" => asset!("icons/volvid-logo-vol.svg"),
+            "icons/volvid-logo-vid.svg" => asset!("icons/volvid-logo-vid.svg"),
+            "icons/workers.svg" => asset!("icons/workers.svg"),
             _ => return Ok(None),
         };
         Ok(Some(bytes))
@@ -62,22 +69,29 @@ impl AssetSource for Assets {
                 "alert.svg",
                 "arrow-left.svg",
                 "check.svg",
+                "clock.svg",
                 "close.svg",
                 "download.svg",
+                "external.svg",
+                "film.svg",
                 "folder.svg",
                 "history.svg",
+                "image.svg",
                 "info.svg",
                 "link.svg",
+                "music.svg",
                 "new-download.svg",
                 "pause.svg",
                 "play.svg",
                 "queue.svg",
                 "refresh.svg",
+                "scissors.svg",
                 "search.svg",
                 "settings.svg",
-                "volvid-logo.svg",
-                "volvid-logo-light.svg",
-                "volvid-256.png",
+                "trash.svg",
+                "volvid-logo-vol.svg",
+                "volvid-logo-vid.svg",
+                "workers.svg",
             ]
             .into_iter()
             .map(SharedString::from)
@@ -216,7 +230,7 @@ fn main() {
         controller.set_route(route);
     }
 
-    Application::new()
+    gpui_platform::application()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             let _ = cx.text_system().add_fonts(vec![
@@ -225,7 +239,7 @@ fn main() {
             ]);
             text_input::bind_keys(cx);
 
-            cx.on_window_closed(|cx| {
+            cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }
@@ -250,11 +264,11 @@ fn main() {
                 move |window, cx| {
                     let view = cx.new(|cx| VolvidApp::new(controller, guard, cx));
                     let focus = view.read(cx).root_focus.clone();
-                    window.focus(&focus);
+                    window.focus(&focus, cx);
                     view
                 },
             )
-            .expect("failed to open Volvid window");
+            .detach_and_log_err(cx);
             cx.activate(true);
             // Tell the previous process that the updated binary initialized
             // successfully and can be kept.
@@ -264,4 +278,23 @@ fn main() {
                 let _ = std::fs::write(path, b"ready");
             }
         });
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    #[test]
+    fn every_listed_icon_is_embedded() {
+        let names = Assets.list("icons").expect("list embedded icons");
+        assert!(names.iter().any(|name| name == "volvid-logo-vol.svg"));
+        assert!(names.iter().any(|name| name == "volvid-logo-vid.svg"));
+        for name in names {
+            let path = format!("icons/{name}");
+            assert!(
+                Assets.load(&path).expect("load icon").is_some(),
+                "icon {path} is listed but not embedded"
+            );
+        }
+    }
 }

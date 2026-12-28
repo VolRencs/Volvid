@@ -6,7 +6,7 @@
 
 **A fast, modern YouTube downloader for the desktop — built with Rust and GPUI.**
 
-[![Rust](https://img.shields.io/badge/Rust-1.100.1%2B-000000?style=flat-square&logo=rust)](rust-toolchain.toml)
+[![Rust](https://img.shields.io/badge/Rust-1.101.0%2B-000000?style=flat-square&logo=rust)](rust-toolchain.toml)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20Wayland-5CC8E8?style=flat-square)](#platforms)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 
@@ -28,7 +28,7 @@ been removed; the new app is a native GPU-rendered desktop application.
 
 ## Features
 
-- **Modern GUI** — GPUI, dark/light themes, custom coral/cyan palette.
+- **Modern GUI** — redesigned GPUI interface, dark/light themes, unified coral/cyan palette and a two-colour VOLVID wordmark.
 - **Video preview** — YouTube thumbnails are fetched and shown on the download screen.
 - **Quality scan** — real heights, availability and estimated sizes from `ytrust`.
 - **Formats** — Original MP4, H.264, H.265, VP9, AV1, MKV copy; MP3 320/192, M4A, Opus, FLAC.
@@ -50,7 +50,7 @@ been removed; the new app is a native GPU-rendered desktop application.
 
 ### Requirements
 
-- **Rust 1.100.1+** for building from source.
+- **Rust 1.101.0+** for building from source.
 - `ytrust` 1.6.0+ (1.x series) and `ffmpeg` are required at runtime. Volvid can
   install managed copies from the dependency screen if they are missing. `node`
   26+ is optional and is used to solve YouTube JavaScript challenges for
@@ -101,9 +101,13 @@ once with `--version`, and only then replace the executable atomically.
 `VOLVID_UPDATE_MANIFEST` overrides the manifest URL for testing. See
 [`docs/RELEASING.md`](docs/RELEASING.md) for the release process.
 
-## Screenshot
+## Screenshots
 
 ![Volvid home](docs/screenshots/gui.png)
+
+![Download settings](docs/screenshots/configure.png)
+
+![Settings](docs/screenshots/settings.png)
 
 ## Architecture
 

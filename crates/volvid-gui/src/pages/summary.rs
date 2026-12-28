@@ -4,7 +4,7 @@ use volvid_core::DownloadMode;
 
 use crate::app::VolvidApp;
 use crate::format;
-use crate::theme::{self, Palette};
+use crate::theme::{self, ButtonKind, Palette};
 
 pub fn summary(
     app: &mut VolvidApp,
@@ -15,6 +15,7 @@ pub fn summary(
     let p = *p;
     let s = app.s();
     let locale = app.controller.state.locale;
+    let total = app.controller.state.history.len();
     let ok = app
         .controller
         .state
@@ -22,8 +23,7 @@ pub fn summary(
         .iter()
         .filter(|item| item.ok)
         .count();
-    let failed = app.controller.state.history.len().saturating_sub(ok);
-    let total = app.controller.state.history.len();
+    let failed = total.saturating_sub(ok);
     let history: Vec<_> = app
         .controller
         .state
@@ -34,6 +34,33 @@ pub fn summary(
         .cloned()
         .collect();
 
+    let clear = theme::button_with_icon(
+        "history-clear",
+        "icons/trash.svg",
+        s.clear_history,
+        ButtonKind::Danger,
+        total > 0,
+        &p,
+    )
+    .when(total > 0, |this| {
+        this.on_click(cx.listener(|this, _, _, cx| {
+            this.controller.state.clear_history_modal = true;
+            cx.notify();
+        }))
+    });
+    let new_download = theme::button_with_icon(
+        "history-new",
+        "icons/new-download.svg",
+        s.nav_new,
+        ButtonKind::Primary,
+        true,
+        &p,
+    )
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.controller.set_route(Route::Home);
+        cx.notify();
+    }));
+
     let mut page = div()
         .id("page-summary")
         .flex()
@@ -42,47 +69,42 @@ pub fn summary(
         .h_full()
         .overflow_y_scroll()
         .scrollbar_width(px(8.))
-        .pb_5()
+        .pb_6()
         .child(
             div()
                 .flex()
-                .items_center()
+                .flex_wrap()
+                .items_start()
+                .justify_end()
                 .gap_3()
+                .child(
+                    theme::page_header(s.history_title, Some(s.session_history.to_owned()), &p)
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(theme::title(s.history_title, &p))
-                        .child(theme::muted(s.session_history, &p)),
-                )
-                .child(div().flex_1())
-                .child(
-                    theme::secondary_button("history-clear", s.clear_history, &p)
-                        .when(total == 0, |this| this.opacity(0.45))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.controller.state.history.is_empty() {
-                                this.controller.clear_history();
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    theme::primary_button("history-new", s.nav_new, &p).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.controller.set_route(Route::Home);
-                            cx.notify();
-                        },
-                    )),
+                        .items_center()
+                        .gap_2()
+                        .child(clear)
+                        .child(new_download),
                 ),
         )
         .child(
-            theme::card(&p)
+            div()
                 .flex()
-                .gap_8()
-                .child(stat(s.completed, ok, p.success, &p))
-                .child(stat(s.failed, failed, p.danger, &p))
-                .child(stat(s.session_history, total, p.accent, &p)),
+                .flex_wrap()
+                .gap_3()
+                .child(stat("icons/check.svg", s.completed, ok, p.success, &p))
+                .child(stat("icons/alert.svg", s.failed, failed, p.danger, &p))
+                .child(stat(
+                    "icons/history.svg",
+                    s.session_history,
+                    total,
+                    p.accent,
+                    &p,
+                )),
         );
 
     if history.is_empty() {
@@ -95,73 +117,120 @@ pub fn summary(
         return page;
     }
 
+    let mut list = theme::card(&p).flex().flex_col().gap_0();
     for (index, item) in history.into_iter().enumerate() {
         let color = if item.ok { p.success } else { p.danger };
         let timestamp = format::timestamp(item.timestamp, locale);
         let output = item.output_dir.clone();
+        let mode_color = match item.mode {
+            DownloadMode::Video => p.accent,
+            DownloadMode::Audio => p.selection,
+            DownloadMode::Thumbnail => p.warning,
+        };
         let mode = match item.mode {
             DownloadMode::Video => s.mode_video,
             DownloadMode::Audio => s.mode_audio,
             DownloadMode::Thumbnail => s.mode_thumbnail,
         };
-        page = page.child(
-            theme::card(&p)
+        if index > 0 {
+            list = list.child(theme::divider(&p));
+        }
+        list = list.child(
+            div()
+                .id(SharedString::from(format!(
+                    "history-row-{}-{index}",
+                    item.timestamp
+                )))
                 .flex()
-                .flex_col()
-                .gap_2()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .py_3()
                 .child(
                     div()
+                        .size(px(34.))
+                        .flex_none()
+                        .rounded_lg()
+                        .bg(color.opacity(0.12))
+                        .border_1()
+                        .border_color(color.opacity(0.28))
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .child(div().size(px(8.)).rounded_full().bg(color))
+                        .justify_center()
+                        .child(theme::icon(
+                            if item.ok {
+                                "icons/check.svg"
+                            } else {
+                                "icons/alert.svg"
+                            },
+                            16.,
+                            color,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(14.))
-                                .text_color(p.text)
-                                .child(item.label),
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(120.))
+                                        .truncate()
+                                        .text_size(px(14.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(item.label),
+                                )
+                                .child(theme::badge(mode, mode_color))
+                                .when(item.failed > 0, |this| {
+                                    this.child(theme::badge(
+                                        volvid_i18n::format_failed_items(item.failed, locale),
+                                        p.danger,
+                                    ))
+                                }),
                         )
-                        .when(item.failed > 0, |this| {
-                            this.child(theme::badge(
-                                volvid_i18n::format_failed_items(item.failed, locale),
-                                p.danger,
-                                p.card_hover,
-                            ))
+                        .when(!item.url.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(p.subtle)
+                                    .child(item.url.clone()),
+                            )
                         })
-                        .child(theme::muted(timestamp, &p)),
-                )
-                .when(!item.url.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(p.muted)
-                            .child(item.url.clone()),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(theme::badge(mode, p.accent, p.card_hover))
                         .when(item.items > 1, |this| {
-                            this.child(theme::muted(
+                            this.child(theme::meta(
                                 volvid_i18n::format_job_items(item.items, locale),
                                 &p,
                             ))
-                        })
-                        .child(div().flex_1())
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_none()
+                        .child(theme::meta(timestamp, &p))
                         .child(
-                            theme::ghost_button(
+                            theme::button_with_icon(
                                 SharedString::from(format!(
                                     "history-open-{}-{index}",
                                     item.timestamp
                                 )),
+                                "icons/external.svg",
                                 s.open_folder,
+                                ButtonKind::Ghost,
+                                true,
                                 &p,
                             )
                             .on_click(cx.listener(
@@ -173,20 +242,46 @@ pub fn summary(
                 ),
         );
     }
+    page = page.child(list);
+    if total > 50 {
+        page = page.child(theme::meta(
+            s.history_showing_last
+                .replacen("%d", &50usize.to_string(), 1)
+                .replacen("%d", &total.to_string(), 1),
+            &p,
+        ));
+    }
     page
 }
 
-fn stat(label: &str, value: usize, color: gpui::Hsla, p: &Palette) -> impl IntoElement {
-    div()
+fn stat(
+    icon_path: &'static str,
+    label: &str,
+    value: usize,
+    color: gpui::Hsla,
+    p: &Palette,
+) -> impl IntoElement {
+    theme::card(p)
+        .p_4()
+        .flex_1()
+        .min_w(px(170.))
         .flex()
         .flex_col()
-        .gap_1()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(theme::icon_tile(icon_path, color))
+                .child(theme::section_title(label.to_owned(), p)),
+        )
         .child(
             div()
                 .text_size(px(28.))
-                .font_weight(gpui::FontWeight::BOLD)
+                .line_height(px(32.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(color)
                 .child(value.to_string()),
         )
-        .child(theme::muted(label.to_owned(), p))
 }

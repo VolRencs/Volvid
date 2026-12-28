@@ -1,5 +1,51 @@
 # Changelog
 
+## 8.3.0
+
+### Changed
+
+- Updated Rust to 1.101.0 and refreshed every direct and transitive Cargo
+  dependency, including GPUI 0.3. Removed the obsolete vendored `xattr` and
+  `proc-macro-error2` patches and the direct `smallvec` dependency.
+- Reworked the interface: a unified design system and icon set, a two-colour
+  VOLVID wordmark in the sidebar, redesigned home, configuration, playlist,
+  queue, history and settings pages, refreshed modals and toasts, and proper
+  disabled states.
+- The queue now exposes separate Pause all and Resume all actions and groups
+  active and finished jobs.
+- Clearing history asks for confirmation, and "Select all" in a filtered
+  playlist only selects visible entries.
+- Transcoding and audio-language retagging show their phase in the queue.
+- Polished UI alignment: dialog close buttons sit in the top-right corner,
+  form controls share a consistent height, page header actions wrap cleanly,
+  and settings update actions align with the version row.
+
+### Fixed
+
+- Updates are rejected unless the manifest or API provides both a size and a
+  SHA-256 checksum, and download URLs must match the advertised release tag.
+- Restarting after an update no longer blocks the UI thread while the new
+  process starts.
+- Clearing finished jobs now removes cancelled jobs once their cleanup task
+  has stopped.
+- A successful backend result during a pause/resume race is no longer
+  discarded and re-downloaded.
+- Dependency detection uses the injected application paths, and installing
+  ytrust picks the newest supported 1.x release instead of falling back to
+  the minimum version when the latest release is an unsupported major.
+- FFmpeg archives are validated before extraction, and archive extraction
+  counts actual written bytes rather than trusting archive headers.
+- Failed download attempts clean up their own artifacts while preserving
+  pre-existing files; paths reported by ytrust are restricted to the job's
+  output directory.
+- IME composition keeps its caret and selection inside the composed text.
+- `hh:mm:ss` timestamps reject minute values above 59, and YouTube
+  `/embed/` and `/v/` links are recognized.
+- Switching language clears stale localized messages and regenerates queue
+  job details in the selected language.
+- Playlist quality scanning reuses the first video's probe instead of
+  fetching it twice.
+
 ## 8.2.0
 
 ### Changed

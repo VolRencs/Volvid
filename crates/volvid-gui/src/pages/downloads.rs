@@ -1,9 +1,11 @@
-use gpui::{Context, SharedString, Window, div, prelude::*, px};
-use volvid_app::{JobStatus, Route};
-use volvid_i18n::{format_bytes, format_elapsed};
+use std::sync::Arc;
+
+use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px};
+use volvid_app::{JobStatus, JobView, Route};
+use volvid_i18n::{engine_error_text, format_bytes, format_elapsed};
 
 use crate::app::VolvidApp;
-use crate::theme::{self, Palette};
+use crate::theme::{self, ButtonKind, Palette};
 
 pub fn downloads(
     app: &mut VolvidApp,
@@ -23,17 +25,85 @@ pub fn downloads(
         .iter()
         .filter(|job| job.status == JobStatus::Failed)
         .count();
-    let has_pending = state
-        .jobs
-        .iter()
-        .any(|job| matches!(job.status, JobStatus::Active | JobStatus::Queued));
-    let has_finished = state.jobs.iter().any(|job| {
-        matches!(
-            job.status,
-            JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
-        )
-    });
+    let has_pending = running + queued > 0;
+    let has_finished = state.has_finished_jobs();
     let jobs: Vec<_> = state.jobs.iter().rev().cloned().collect();
+    let in_progress: Vec<JobView> = jobs
+        .iter()
+        .filter(|job| job.status.is_pending())
+        .cloned()
+        .collect();
+    let finished: Vec<JobView> = jobs
+        .into_iter()
+        .filter(|job| !job.status.is_pending())
+        .collect();
+
+    let summary = {
+        let mut parts = vec![
+            s.downloading_count.replace("%d", &running.to_string()),
+            s.waiting_count.replace("%d", &queued.to_string()),
+        ];
+        if paused > 0 {
+            parts.push(s.paused_count.replace("%d", &paused.to_string()));
+        }
+        parts.push(s.errors_count.replace("%d", &failed.to_string()));
+        parts.join("  ·  ")
+    };
+
+    let pause_all = theme::button_with_icon(
+        "queue-pause",
+        "icons/pause.svg",
+        s.pause_all,
+        ButtonKind::Secondary,
+        has_pending,
+        &p,
+    )
+    .when(has_pending, |this| {
+        this.on_click(cx.listener(|this, _, _, cx| {
+            this.controller.pause_all_jobs();
+            cx.notify();
+        }))
+    });
+    let resume_all = theme::button_with_icon(
+        "queue-resume",
+        "icons/play.svg",
+        s.resume_all,
+        ButtonKind::Secondary,
+        paused > 0,
+        &p,
+    )
+    .when(paused > 0, |this| {
+        this.on_click(cx.listener(|this, _, _, cx| {
+            this.controller.resume_all_jobs();
+            cx.notify();
+        }))
+    });
+    let clear = theme::button_with_icon(
+        "queue-clear",
+        "icons/trash.svg",
+        s.clear_finished,
+        ButtonKind::Ghost,
+        has_finished,
+        &p,
+    )
+    .when(has_finished, |this| {
+        this.on_click(cx.listener(|this, _, _, cx| {
+            this.controller.clear_finished_jobs();
+            cx.notify();
+        }))
+    });
+    let new_download = theme::button_with_icon(
+        "queue-new",
+        "icons/new-download.svg",
+        s.nav_new,
+        ButtonKind::Primary,
+        true,
+        &p,
+    )
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.controller.set_route(Route::Home);
+        cx.notify();
+    }));
 
     let mut page = div()
         .id("page-downloads")
@@ -43,125 +113,325 @@ pub fn downloads(
         .h_full()
         .overflow_y_scroll()
         .scrollbar_width(px(8.))
-        .pb_5()
+        .pb_6()
         .child(
             div()
                 .flex()
                 .flex_wrap()
-                .items_center()
+                .items_start()
+                .justify_end()
                 .gap_3()
+                .child(
+                    theme::page_header(s.queue, Some(summary), &p)
+                        .flex_1()
+                        .min_w(px(300.)),
+                )
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(theme::title(s.queue, &p))
-                        .child(theme::muted(
-                            {
-                                let mut parts = vec![
-                                    s.downloading_count.replace("%d", &running.to_string()),
-                                    s.waiting_count.replace("%d", &queued.to_string()),
-                                ];
-                                if paused > 0 {
-                                    parts.push(s.paused_count.replace("%d", &paused.to_string()));
-                                }
-                                parts.push(s.errors_count.replace("%d", &failed.to_string()));
-                                parts.join("  ·  ")
-                            },
-                            &p,
-                        )),
-                )
-                .child(div().flex_1())
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(pause_all)
+                        .child(resume_all)
+                        .child(clear)
+                        .child(new_download),
+                ),
+        );
+
+    if in_progress.is_empty() && finished.is_empty() {
+        let start = theme::button_with_icon(
+            "queue-empty-new",
+            "icons/new-download.svg",
+            s.nav_new,
+            ButtonKind::Primary,
+            true,
+            &p,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.controller.set_route(Route::Home);
+            cx.notify();
+        }));
+        page = page.child(
+            theme::card(&p)
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .child(theme::empty_state(
+                    "icons/download.svg",
+                    s.no_downloads,
+                    s.no_downloads_hint,
+                    &p,
+                ))
+                .child(start),
+        );
+        return page;
+    }
+
+    if !in_progress.is_empty() {
+        page = page.child(section_heading(s.queue_in_progress, in_progress.len(), &p));
+        for job in in_progress {
+            let image = app.job_image(job.id).cloned();
+            page = page.child(job_card(job, image, s, locale, &p, cx));
+        }
+    }
+    if !finished.is_empty() {
+        page = page.child(section_heading(s.queue_finished, finished.len(), &p));
+        for job in finished {
+            let image = app.job_image(job.id).cloned();
+            page = page.child(job_card(job, image, s, locale, &p, cx));
+        }
+    }
+    page
+}
+
+fn section_heading(label: &str, count: usize, p: &Palette) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .mt_1()
+        .child(theme::section_title(label, p))
+        .child(theme::badge(count.to_string(), p.muted))
+}
+
+fn job_card(
+    job: JobView,
+    image: Option<Arc<gpui::RenderImage>>,
+    s: &volvid_i18n::Strings,
+    locale: volvid_core::Locale,
+    p: &Palette,
+    cx: &mut Context<VolvidApp>,
+) -> AnyElement {
+    let status = job.status;
+    let color = match status {
+        JobStatus::Active => p.accent,
+        JobStatus::Queued => p.selection,
+        JobStatus::Paused => p.warning,
+        JobStatus::Completed => p.success,
+        JobStatus::Failed => p.danger,
+        JobStatus::Cancelled => p.subtle,
+    };
+    let progress = if status == JobStatus::Completed {
+        1.0
+    } else {
+        (job.progress() as f32 / 100.0).clamp(0.0, 1.0)
+    };
+    let has_image = image.is_some();
+    let id = job.id;
+    let title = job.title.clone();
+    let detail = job.detail.clone();
+    let output = job.output_dir.clone();
+
+    let thumbnail = div()
+        .w(px(132.))
+        .h(px(78.))
+        .flex_none()
+        .rounded_lg()
+        .overflow_hidden()
+        .bg(p.track)
+        .border_1()
+        .border_color(p.border)
+        .when_some(image, |this, image| {
+            this.child(
+                gpui::img(image)
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Cover),
+            )
+        })
+        .when(!has_image, |this| {
+            this.flex()
+                .items_center()
+                .justify_center()
+                .child(theme::icon("icons/play.svg", 24., p.subtle))
+        });
+
+    let progress_bar = if status == JobStatus::Active {
+        theme::progress_bar(p, progress, 7.)
+    } else {
+        theme::progress_bar_colored(p, progress, 7., color, color)
+    };
+
+    let mut actions = div().w(px(132.)).flex_none().flex().flex_col().gap_2();
+    match status {
+        JobStatus::Active => {
+            actions = actions
                 .child(
-                    theme::secondary_button("queue-clear", s.clear_finished, &p)
-                        .when(!has_finished, |this| this.opacity(0.45))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.controller.state.has_finished_jobs() {
-                                this.controller.clear_finished_jobs();
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    theme::secondary_button(
-                        "queue-pause",
-                        if paused > 0 && !has_pending {
-                            s.resume_all
-                        } else {
-                            s.pause_all
-                        },
-                        &p,
+                    theme::button_with_icon(
+                        SharedString::from(format!("job-pause-{id}")),
+                        "icons/pause.svg",
+                        s.pause,
+                        ButtonKind::Secondary,
+                        true,
+                        p,
                     )
-                    .when(!has_pending && paused == 0, |this| this.opacity(0.45))
+                    .w_full()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if has_pending {
-                            this.controller.pause_all_jobs();
-                        } else if this.controller.state.paused_jobs() > 0 {
-                            this.controller.resume_all_jobs();
-                        }
+                        this.controller.pause_job(id);
                         cx.notify();
                     })),
                 )
                 .child(
-                    theme::primary_button("queue-new", s.nav_new, &p).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.controller.set_route(Route::Home);
-                            cx.notify();
-                        },
-                    )),
-                ),
-        );
-
-    if jobs.is_empty() {
-        page = page.child(theme::card(&p).child(theme::empty_state(
-            "icons/download.svg",
-            s.no_downloads,
-            "",
-            &p,
-        )));
-        return page;
+                    theme::button_with_icon(
+                        SharedString::from(format!("job-cancel-{id}")),
+                        "icons/close.svg",
+                        s.cancel,
+                        ButtonKind::Danger,
+                        true,
+                        p,
+                    )
+                    .w_full()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.controller.cancel_job(id);
+                        cx.notify();
+                    })),
+                );
+        }
+        JobStatus::Paused => {
+            actions = actions
+                .child(
+                    theme::button_with_icon(
+                        SharedString::from(format!("job-resume-{id}")),
+                        "icons/play.svg",
+                        s.resume,
+                        ButtonKind::Primary,
+                        true,
+                        p,
+                    )
+                    .w_full()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.controller.resume_job(id);
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    theme::button_with_icon(
+                        SharedString::from(format!("job-cancel-{id}")),
+                        "icons/close.svg",
+                        s.cancel,
+                        ButtonKind::Danger,
+                        true,
+                        p,
+                    )
+                    .w_full()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.controller.cancel_job(id);
+                        cx.notify();
+                    })),
+                );
+        }
+        JobStatus::Queued => {
+            actions = actions.child(
+                theme::button_with_icon(
+                    SharedString::from(format!("job-cancel-{id}")),
+                    "icons/close.svg",
+                    s.cancel,
+                    ButtonKind::Danger,
+                    true,
+                    p,
+                )
+                .w_full()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.controller.cancel_job(id);
+                    cx.notify();
+                })),
+            );
+        }
+        JobStatus::Failed => {
+            actions = actions
+                .child(
+                    theme::button_with_icon(
+                        SharedString::from(format!("job-retry-{id}")),
+                        "icons/refresh.svg",
+                        s.retry,
+                        ButtonKind::Primary,
+                        true,
+                        p,
+                    )
+                    .w_full()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.controller.retry_job(id);
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    theme::button_with_icon(
+                        SharedString::from(format!("job-remove-{id}")),
+                        "icons/trash.svg",
+                        s.remove,
+                        ButtonKind::Ghost,
+                        true,
+                        p,
+                    )
+                    .w_full()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.controller.dismiss_job(id);
+                        cx.notify();
+                    })),
+                );
+        }
+        JobStatus::Completed => {
+            actions = actions
+                .child(
+                    theme::button_with_icon(
+                        SharedString::from(format!("job-open-{id}")),
+                        "icons/external.svg",
+                        s.open_folder,
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                    )
+                    .w_full()
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.controller.open_folder(output.clone());
+                    })),
+                )
+                .child(
+                    theme::button_with_icon(
+                        SharedString::from(format!("job-dismiss-{id}")),
+                        "icons/trash.svg",
+                        s.remove,
+                        ButtonKind::Ghost,
+                        true,
+                        p,
+                    )
+                    .w_full()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.controller.dismiss_job(id);
+                        cx.notify();
+                    })),
+                );
+        }
+        JobStatus::Cancelled => {
+            actions = actions.child(
+                theme::button_with_icon(
+                    SharedString::from(format!("job-dismiss-{id}")),
+                    "icons/trash.svg",
+                    s.remove,
+                    ButtonKind::Ghost,
+                    true,
+                    p,
+                )
+                .w_full()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.controller.dismiss_job(id);
+                    cx.notify();
+                })),
+            );
+        }
     }
 
-    for job in jobs {
-        let color = match job.status {
-            JobStatus::Active => p.accent,
-            JobStatus::Completed => p.success,
-            JobStatus::Failed => p.danger,
-            JobStatus::Paused => p.warning,
-            _ => p.muted,
-        };
-        let progress = job.progress() as f32 / 100.0;
-        let image = app.job_image(job.id).cloned();
-        let has_image = image.is_some();
-        let id = job.id;
-        let title = job.title.clone();
-        let detail = job.detail.clone();
-        let output = job.output_dir.clone();
-        let status = job.status;
-        let mut card = theme::card(&p).flex().gap_4().items_start();
-        card = card.child(
-            div()
-                .w(px(124.))
-                .h(px(80.))
-                .flex_none()
-                .rounded_lg()
-                .overflow_hidden()
-                .bg(p.track)
-                .when_some(image, |this, image| {
-                    this.child(
-                        gpui::img(image)
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Cover),
-                    )
-                })
-                .when(!has_image, |this| {
-                    this.flex()
-                        .items_center()
-                        .justify_center()
-                        .child(theme::icon("icons/play.svg", 26., p.muted))
-                }),
-        );
-        card = card.child(
+    theme::card(p)
+        .p_4()
+        .flex()
+        .items_start()
+        .gap_4()
+        .when(status == JobStatus::Active, |this| {
+            this.border_color(p.accent.opacity(0.45))
+        })
+        .child(thumbnail)
+        .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
@@ -193,7 +463,6 @@ pub fn downloads(
                                 JobStatus::Cancelled => s.cancelled,
                             },
                             color,
-                            p.card_hover,
                         )),
                 )
                 .child(
@@ -203,7 +472,7 @@ pub fn downloads(
                         .text_color(p.muted)
                         .child(detail),
                 )
-                .child(theme::progress_bar(&p, progress, 7.))
+                .child(progress_bar)
                 .child(
                     div()
                         .flex()
@@ -214,148 +483,18 @@ pub fn downloads(
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(px(12.))
                                 .text_color(color)
-                                .child(status_text(&job, s)),
+                                .child(status_text(&job, s, locale)),
                         )
-                        .child(theme::muted(job_meta(&job, s, locale), &p)),
+                        .child(theme::meta(job_meta(&job, s, locale), p)),
                 ),
-        );
-        let mut actions = div().flex().flex_col().items_end().gap_2();
-        match status {
-            JobStatus::Active => {
-                actions = actions
-                    .child(
-                        theme::secondary_button(
-                            SharedString::from(format!("job-pause-{id}")),
-                            s.pause,
-                            &p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.controller.pause_job(id);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        theme::danger_button(
-                            SharedString::from(format!("job-cancel-{id}")),
-                            s.cancel,
-                            &p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.controller.cancel_job(id);
-                            cx.notify();
-                        })),
-                    );
-            }
-            JobStatus::Paused => {
-                actions = actions
-                    .child(
-                        theme::primary_button(
-                            SharedString::from(format!("job-resume-{id}")),
-                            s.resume,
-                            &p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.controller.resume_job(id);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        theme::danger_button(
-                            SharedString::from(format!("job-cancel-{id}")),
-                            s.cancel,
-                            &p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.controller.cancel_job(id);
-                            cx.notify();
-                        })),
-                    );
-            }
-            JobStatus::Queued => {
-                actions = actions.child(
-                    theme::danger_button(
-                        SharedString::from(format!("job-cancel-{id}")),
-                        s.cancel,
-                        &p,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.controller.cancel_job(id);
-                        cx.notify();
-                    })),
-                );
-            }
-            JobStatus::Failed => {
-                actions = actions
-                    .child(
-                        theme::primary_button(
-                            SharedString::from(format!("job-retry-{id}")),
-                            s.retry,
-                            &p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.controller.retry_job(id);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        theme::danger_button(
-                            SharedString::from(format!("job-remove-{id}")),
-                            s.remove,
-                            &p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.controller.dismiss_job(id);
-                            cx.notify();
-                        })),
-                    );
-            }
-            JobStatus::Completed => {
-                actions = actions
-                    .child(
-                        theme::secondary_button(
-                            SharedString::from(format!("job-open-{id}")),
-                            s.open_folder,
-                            &p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, _cx| {
-                            this.controller.open_folder(output.clone());
-                        })),
-                    )
-                    .child(
-                        theme::ghost_button(
-                            SharedString::from(format!("job-dismiss-{id}")),
-                            s.remove,
-                            &p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.controller.dismiss_job(id);
-                            cx.notify();
-                        })),
-                    );
-            }
-            JobStatus::Cancelled => {
-                actions = actions.child(
-                    theme::ghost_button(
-                        SharedString::from(format!("job-dismiss-{id}")),
-                        s.remove,
-                        &p,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.controller.dismiss_job(id);
-                        cx.notify();
-                    })),
-                );
-            }
-        }
-        card = card.child(actions);
-        page = page.child(card);
-    }
-    page
+        )
+        .child(actions)
+        .into_any_element()
 }
 
-fn status_text(job: &volvid_app::JobView, s: &volvid_i18n::Strings) -> String {
+fn status_text(job: &JobView, s: &volvid_i18n::Strings, locale: volvid_core::Locale) -> String {
     match job.status {
         JobStatus::Queued => s.queued.to_owned(),
         JobStatus::Active => job
@@ -368,17 +507,14 @@ fn status_text(job: &volvid_app::JobView, s: &volvid_i18n::Strings) -> String {
         JobStatus::Completed => s.completed.to_owned(),
         JobStatus::Failed => job
             .error
-            .clone()
+            .as_deref()
+            .map(|error| engine_error_text(error, locale))
             .unwrap_or_else(|| s.download_failed.to_owned()),
         JobStatus::Cancelled => s.cancelled.to_owned(),
     }
 }
 
-fn job_meta(
-    job: &volvid_app::JobView,
-    s: &volvid_i18n::Strings,
-    locale: volvid_core::Locale,
-) -> String {
+fn job_meta(job: &JobView, s: &volvid_i18n::Strings, locale: volvid_core::Locale) -> String {
     let mut parts = Vec::new();
     if job.is_playlist && job.total > 0 {
         parts.push(format!("{} / {}", job.finished(), job.total));
@@ -399,7 +535,7 @@ fn job_meta(
                 format_bytes(slot.total_b, locale)
             ));
         }
-        if slot.eta_secs > 0 {
+        if slot.eta_secs > 0 && job.status.is_pending() {
             parts.push(format!(
                 "{} {}",
                 volvid_core::format_clock(slot.eta_secs),
@@ -407,12 +543,8 @@ fn job_meta(
             ));
         }
     }
-    if job.status.is_pending() {
-        parts.join("  ·  ")
-    } else if job.started {
+    if !job.status.is_pending() && job.started {
         parts.push(format_elapsed(job.elapsed.as_secs() as i64, locale));
-        parts.join("  ·  ")
-    } else {
-        parts.join("  ·  ")
     }
+    parts.join("  ·  ")
 }

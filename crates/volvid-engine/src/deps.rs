@@ -127,6 +127,7 @@ pub fn detect_dependency(spec: &DepSpec, paths: &AppPaths) -> DependencyInfo {
 }
 
 pub async fn enrich_deps(
+    paths: &AppPaths,
     mut deps: CheckDepsResult,
     cancel: Option<CancellationToken>,
 ) -> CheckDepsResult {
@@ -146,7 +147,7 @@ pub async fn enrich_deps(
     }
 
     if !ytrust_version_supported(&deps.ytrust.version)
-        && let Some(path) = alternate_dependency_path(&deps.ytrust, &YTRUST_SPEC)
+        && let Some(path) = alternate_dependency_path(paths, &deps.ytrust, &YTRUST_SPEC)
     {
         let version = probe_version(&path, YTRUST_SPEC.version_args, cancel.clone()).await;
         if ytrust_version_supported(&version) {
@@ -179,7 +180,7 @@ pub async fn enrich_deps(
     if node_major(&deps.node.version).is_none_or(|major| major < MIN_NODE_MAJOR)
         && deps.node.source == DependencySource::System
     {
-        let managed = (NODE_SPEC.managed)(&AppPaths::detect());
+        let managed = (NODE_SPEC.managed)(paths);
         if managed.is_file() {
             let version = probe_version(
                 &managed.to_string_lossy(),
@@ -200,14 +201,18 @@ pub async fn enrich_deps(
     deps
 }
 
-fn alternate_dependency_path(dep: &DependencyInfo, spec: &DepSpec) -> Option<String> {
+fn alternate_dependency_path(
+    paths: &AppPaths,
+    dep: &DependencyInfo,
+    spec: &DepSpec,
+) -> Option<String> {
     let current = dep.path.trim();
     let candidate = match dep.source {
         DependencySource::Managed => which::which(spec.name)
             .ok()
             .map(|path| clean_abs(path).to_string_lossy().into_owned()),
         DependencySource::System => {
-            let managed = (spec.managed)(&AppPaths::detect());
+            let managed = (spec.managed)(paths);
             managed
                 .is_file()
                 .then(|| managed.to_string_lossy().into_owned())

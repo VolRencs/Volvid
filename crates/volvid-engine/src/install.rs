@@ -19,6 +19,8 @@ use crate::paths::{AppPaths, binary_name, replace_file};
 
 pub(crate) const YTRUST_RELEASES: &str =
     "https://api.github.com/repos/VolRencs/ytrust/releases/latest";
+const YTRUST_RELEASES_LIST: &str =
+    "https://api.github.com/repos/VolRencs/ytrust/releases?per_page=50";
 const YTRUST_RELEASE_TAG_BASE: &str = "https://api.github.com/repos/VolRencs/ytrust/releases/tags";
 pub(crate) const NODE_BASE: &str = "https://nodejs.org/download/release/latest/";
 pub(crate) const FFMPEG_RELEASES: &str =
@@ -116,15 +118,34 @@ fn release_version(release: &Value) -> Result<Version> {
         .with_context(|| format!("invalid ytrust release version {version_text}"))
 }
 
-/// Prefer the latest release, but fall back to the minimum supported tag when
-/// GitHub's "latest" pointer lags behind a fresh release.
+/// Picks the newest release in the supported 1.x series. GitHub's `latest`
+/// endpoint can point at a newer, unsupported major release.
+fn pick_supported_release(releases: &[Value]) -> Option<Value> {
+    releases
+        .iter()
+        .filter_map(|release| {
+            let version = release_version(release).ok()?;
+            ytrust_version_supported(&version.to_string()).then_some((version, release))
+        })
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, release)| release.clone())
+}
+
+/// Prefer the latest release, then the newest supported 1.x release, and
+/// finally the minimum supported tag when the release API is incomplete.
 async fn fetch_ytrust_release(client: &reqwest::Client) -> Result<Value> {
-    let latest = fetch_json_limited(client, YTRUST_RELEASES, MAX_MANIFEST_BYTES)
-        .await
-        .context("fetch ytrust release metadata")?;
-    let latest_version = release_version(&latest)?;
-    if ytrust_version_supported(&latest_version.to_string()) {
+    if let Ok(latest) = fetch_json_limited(client, YTRUST_RELEASES, MAX_MANIFEST_BYTES).await
+        && let Ok(version) = release_version(&latest)
+        && ytrust_version_supported(&version.to_string())
+    {
         return Ok(latest);
+    }
+
+    if let Ok(list) = fetch_json_limited(client, YTRUST_RELEASES_LIST, 4 * MAX_MANIFEST_BYTES).await
+        && let Some(releases) = list.as_array()
+        && let Some(release) = pick_supported_release(releases)
+    {
+        return Ok(release);
     }
 
     let tag = format!("v{YTRUST_MIN_VERSION}");
@@ -169,13 +190,16 @@ async fn install_ffmpeg(
     }
     std::fs::create_dir_all(&paths.deps_dir)?;
     let staging = tempfile::tempdir_in(&paths.deps_dir)?;
-    let archive_name = latest
-        .url
-        .rsplit('/')
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or("ffmpeg-archive");
-    let archive = staging.path().join(archive_name);
+    let archive_name = safe_asset_name(
+        latest
+            .url
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("ffmpeg-archive"),
+    )?
+    .to_owned();
+    let archive = staging.path().join(&archive_name);
     download_file(
         client,
         &latest.url,
@@ -365,10 +389,6 @@ fn extract_zip(archive: &Path, targets: &[(String, PathBuf)]) -> Result<()> {
     let mut total = 0u64;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
-        total = total.saturating_add(entry.size());
-        if total > MAX_EXTRACTED_BYTES {
-            bail!("archive expands beyond the {MAX_EXTRACTED_BYTES} byte limit");
-        }
         let entry_name = entry.name()?.into_owned();
         let Some(name) = Path::new(&entry_name)
             .file_name()
@@ -383,7 +403,7 @@ fn extract_zip(archive: &Path, targets: &[(String, PathBuf)]) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         let mut out = File::create(target)?;
-        std::io::copy(&mut entry, &mut out)?;
+        copy_entry_limited(&mut entry, &mut out, &mut total)?;
         out.flush()?;
     }
     for (name, target) in targets {
@@ -404,16 +424,24 @@ fn extract_tar_gz(archive: &Path, targets: &[(String, PathBuf)]) -> Result<()> {
     extract_tar(flate2::read::GzDecoder::new(file), targets)
 }
 
+/// Copies one archive entry while counting the bytes actually produced, so a
+/// forged header cannot bypass the extraction budget.
+fn copy_entry_limited<R: Read>(reader: R, output: &mut File, total: &mut u64) -> Result<()> {
+    let remaining = MAX_EXTRACTED_BYTES.saturating_sub(*total);
+    let copied = std::io::copy(&mut reader.take(remaining.saturating_add(1)), output)?;
+    if copied > remaining {
+        bail!("archive expands beyond the {MAX_EXTRACTED_BYTES} byte limit");
+    }
+    *total += copied;
+    Ok(())
+}
+
 fn extract_tar<R: Read>(reader: R, targets: &[(String, PathBuf)]) -> Result<()> {
     let mut tar = tar::Archive::new(reader);
     let mut found = vec![false; targets.len()];
     let mut total = 0u64;
     for entry in tar.entries()? {
-        let mut entry = entry?;
-        total = total.saturating_add(entry.header().size().unwrap_or(0));
-        if total > MAX_EXTRACTED_BYTES {
-            bail!("archive expands beyond the {MAX_EXTRACTED_BYTES} byte limit");
-        }
+        let entry = entry?;
         let path = entry.path()?.to_path_buf();
         let Some(name) = path
             .file_name()
@@ -432,7 +460,7 @@ fn extract_tar<R: Read>(reader: R, targets: &[(String, PathBuf)]) -> Result<()> 
             std::fs::create_dir_all(parent)?;
         }
         let mut out = File::create(target)?;
-        std::io::copy(&mut entry, &mut out)?;
+        copy_entry_limited(entry, &mut out, &mut total)?;
         out.flush()?;
         found[index] = true;
     }
@@ -527,6 +555,31 @@ mod tests {
         assert!(ytrust_version_supported("1.6.1"));
         assert!(!ytrust_version_supported("0.4.3"));
         assert!(!ytrust_version_supported("2.0.0"));
+    }
+
+    #[test]
+    fn picks_newest_supported_ytrust_release() {
+        let releases: Vec<Value> = serde_json::from_str(
+            r#"[
+                {"tag_name": "v2.0.0"},
+                {"tag_name": "v1.6.0"},
+                {"tag_name": "v1.7.2"},
+                {"tag_name": "v1.5.0"}
+            ]"#,
+        )
+        .unwrap();
+        let picked = pick_supported_release(&releases).unwrap();
+        assert_eq!(picked["tag_name"], "v1.7.2");
+
+        let releases: Vec<Value> =
+            serde_json::from_str(r#"[{"tag_name": "v2.0.0"}, {"tag_name": "v1.5.0"}]"#).unwrap();
+        assert!(pick_supported_release(&releases).is_none());
+    }
+
+    #[test]
+    fn rejects_unsafe_ffmpeg_archive_names() {
+        assert!(safe_asset_name("../ffmpeg.zip").is_err());
+        assert!(safe_asset_name("ffmpeg-master-latest-linux64-gpl.tar.xz").is_ok());
     }
 
     #[test]

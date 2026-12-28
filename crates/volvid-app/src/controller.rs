@@ -11,7 +11,7 @@ use crate::backend::Backend;
 use crate::history::{load_history, save_history};
 use crate::state::{
     AppEvent, AppState, Draft, FragmentMode, JobStatus, JobView, MixedChoice, Route, SlotView,
-    ToastKind,
+    ToastKind, format_job_detail,
 };
 
 pub struct Controller {
@@ -336,10 +336,6 @@ impl Controller {
             return;
         }
         let entry_count = entries.len();
-        let fragment_label = fragment
-            .as_ref()
-            .map(|fragment| volvid_core::format_fragment_label(Some(fragment)))
-            .unwrap_or_default();
         let request = DownloadRequest {
             target: target.clone(),
             profile,
@@ -364,36 +360,14 @@ impl Controller {
             return;
         }
 
-        let quality = self
+        let quality_height = self
             .state
             .draft
             .quality
             .as_ref()
             .map(|quality| quality.height)
             .unwrap_or(0);
-        let mut detail = match request.profile.mode {
-            DownloadMode::Video if quality > 0 => format!(
-                "{} · {}p · {}",
-                s.mode_video,
-                quality,
-                request.profile.video_container.to_uppercase()
-            ),
-            DownloadMode::Video => format!(
-                "{} · {}",
-                s.mode_video,
-                request.profile.video_container.to_uppercase()
-            ),
-            DownloadMode::Audio => format!(
-                "{} · {}",
-                s.mode_audio,
-                request.profile.audio_format.to_uppercase()
-            ),
-            DownloadMode::Thumbnail => s.mode_thumbnail.to_owned(),
-        };
-        if !fragment_label.is_empty() {
-            detail.push_str("  ·  ");
-            detail.push_str(&fragment_label);
-        }
+        let detail = format_job_detail(&request, quality_height, self.state.locale);
         let title = self.state.title_for_download();
         let url = target.download_url(self.state.force_single);
         let workers = request.workers;
@@ -404,6 +378,7 @@ impl Controller {
             playlist_mode,
             workers,
             detail,
+            quality_height,
             entry_count,
         );
     }
@@ -430,6 +405,7 @@ impl Controller {
         is_playlist: bool,
         workers: usize,
         detail: String,
+        quality_height: i64,
         entries: usize,
     ) {
         let job_id = self.next_job;
@@ -457,6 +433,7 @@ impl Controller {
             output_dir,
             mode: request.profile.mode,
             detail,
+            quality_height,
             request: Some(request),
             is_playlist,
             total: if is_playlist { entries } else { 0 },
@@ -647,10 +624,11 @@ impl Controller {
 
     pub fn clear_finished_jobs(&mut self) {
         // `recorded` is set only after the terminal backend event has written
-        // the history entry. Removing earlier would lose it.
-        self.state.jobs.retain(|job| {
-            job.status.is_pending() || job.status == JobStatus::Cancelled || !job.recorded
-        });
+        // the history entry. Cancelled jobs stay until their cleanup task has
+        // stopped running in the backend.
+        let backend = &self.backend;
+        self.state
+            .discard_finished_jobs(|job_id| backend.is_job_running(job_id));
     }
 
     pub fn cancel_job(&mut self, job_id: u64) {
@@ -767,6 +745,7 @@ impl Controller {
     pub fn set_locale(&mut self, locale: volvid_core::Locale) {
         self.state.locale = locale;
         self.state.config.locale = locale;
+        self.state.relocalize();
         self.persist_config();
     }
 
@@ -783,6 +762,7 @@ impl Controller {
 
     pub fn clear_history(&mut self) {
         self.state.history.clear();
+        self.state.clear_history_modal = false;
         self.backend.clear_history_async();
     }
 

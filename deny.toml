@@ -26,9 +26,8 @@ wildcards = "deny"
 allow-wildcard-paths = true
 
 [advisories]
-# GPUI 0.2.2 (the newest release) pulls in several unmaintained transitive
-# crates through cosmic-text, usvg, zed-async-tar and its image dependency.
-# Only direct workspace dependencies should fail this check; transitive
-# advisories are tracked upstream until a newer GPUI is available.
+# GPUI 0.3 still pulls a large transitive tree (accesskit, wgpu, usvg,
+# cosmic-text). Only direct workspace dependencies should fail this check;
+# transitive advisories are tracked upstream and re-audited on GPUI updates.
 unmaintained = "workspace"
 yanked = "deny"

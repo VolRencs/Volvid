@@ -18,7 +18,6 @@ pub struct ParsedTarget {
     pub video_id: String,
     pub playlist_id: String,
     pub url_start_at: i64,
-    pub has_url_start: bool,
 }
 
 impl ParsedTarget {
@@ -91,7 +90,7 @@ pub fn parse_target(raw: &str) -> Result<ParsedTarget, TargetError> {
                 target.playlist_id = query(&url, "list");
             }
             "playlist" => target.playlist_id = query(&url, "list"),
-            "shorts" | "live" if !rest.is_empty() => {
+            "shorts" | "live" | "embed" | "v" if !rest.is_empty() => {
                 target.video_id = clean_first_segment(rest);
                 target.playlist_id = query(&url, "list");
             }
@@ -99,9 +98,8 @@ pub fn parse_target(raw: &str) -> Result<ParsedTarget, TargetError> {
         }
     }
 
-    if let Some((seconds, ok)) = parse_url_start(&url) {
+    if let Some(seconds) = parse_url_start(&url) {
         target.url_start_at = seconds;
-        target.has_url_start = ok;
     }
 
     target.kind = match (!target.video_id.is_empty(), !target.playlist_id.is_empty()) {
@@ -164,7 +162,7 @@ fn urlencoding(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
-fn parse_url_start(url: &Url) -> Option<(i64, bool)> {
+fn parse_url_start(url: &Url) -> Option<i64> {
     for key in ["t", "start", "time_continue"] {
         if let Some(seconds) = url
             .query_pairs()
@@ -172,7 +170,7 @@ fn parse_url_start(url: &Url) -> Option<(i64, bool)> {
             .and_then(|(_, value)| parse_flexible_timestamp(&value))
             .filter(|seconds| *seconds > 0)
         {
-            return Some((seconds, true));
+            return Some(seconds);
         }
     }
     let fragment = url.fragment()?.trim();
@@ -184,12 +182,10 @@ fn parse_url_start(url: &Url) -> Option<(i64, bool)> {
             && let Some(seconds) = parse_flexible_timestamp(&value)
             && seconds > 0
         {
-            return Some((seconds, true));
+            return Some(seconds);
         }
     }
-    parse_flexible_timestamp(fragment)
-        .filter(|seconds| *seconds > 0)
-        .map(|seconds| (seconds, true))
+    parse_flexible_timestamp(fragment).filter(|seconds| *seconds > 0)
 }
 
 #[cfg(test)]
@@ -202,7 +198,6 @@ mod tests {
         assert_eq!(target.kind, TargetKind::Video);
         assert_eq!(target.video_id, "dQw4w9WgXcQ");
         assert_eq!(target.url_start_at, 42);
-        assert!(target.has_url_start);
     }
 
     #[test]
@@ -237,6 +232,24 @@ mod tests {
                 .unwrap()
                 .video_id,
             "xyz789"
+        );
+        assert_eq!(
+            parse_target("https://www.youtube.com/embed/embedId123")
+                .unwrap()
+                .video_id,
+            "embedId123"
+        );
+        assert_eq!(
+            parse_target("https://www.youtube.com/v/legacyId123")
+                .unwrap()
+                .video_id,
+            "legacyId123"
+        );
+        assert_eq!(
+            parse_target("https://www.youtube.com/embed/embedId123?list=PL123")
+                .unwrap()
+                .kind,
+            TargetKind::Mixed
         );
     }
 

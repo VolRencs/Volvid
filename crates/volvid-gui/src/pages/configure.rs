@@ -5,7 +5,7 @@ use volvid_i18n::{format_bytes, format_videos, fragment_error_text};
 
 use super::components::{option_row, segment, track_chip};
 use crate::app::VolvidApp;
-use crate::theme::{self, Palette};
+use crate::theme::{self, ButtonKind, Palette};
 
 pub fn configure(
     app: &mut VolvidApp,
@@ -30,25 +30,49 @@ pub fn configure(
         .draft
         .fragment_label(target.as_ref(), duration);
 
+    let subtitle = if is_playlist {
+        format!(
+            "{}  ·  {}  ·  {}",
+            s.configure_title,
+            format_duration(duration),
+            format_videos(selected_count, locale)
+        )
+    } else {
+        format!(
+            "{}  ·  {} {}",
+            s.configure_title,
+            s.duration,
+            format_duration(duration)
+        )
+    };
+
     let header = div()
         .flex()
-        .items_center()
+        .items_start()
         .gap_3()
         .child(
-            theme::secondary_button("configure-back", s.back, &p).on_click(cx.listener(
-                |this, _, _, cx| {
-                    let route = if this.controller.state.is_playlist_mode() {
-                        Route::Playlist
-                    } else {
-                        Route::Home
-                    };
-                    this.controller.set_route(route);
-                    cx.notify();
-                },
-            )),
+            theme::button_with_icon(
+                "configure-back",
+                "icons/arrow-left.svg",
+                s.back,
+                ButtonKind::Secondary,
+                true,
+                &p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                let route = if this.controller.state.is_playlist_mode() {
+                    Route::Playlist
+                } else {
+                    Route::Home
+                };
+                this.controller.set_route(route);
+                cx.notify();
+            })),
         )
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -60,38 +84,90 @@ pub fn configure(
                     },
                     &p,
                 ))
-                .child(theme::muted(
-                    if is_playlist {
-                        format!(
-                            "{}  ·  {}",
-                            format_duration(duration),
-                            format_videos(selected_count, locale)
-                        )
-                    } else {
-                        format!("{} {}", s.duration, format_duration(duration))
-                    },
-                    &p,
-                )),
+                .child(theme::meta(subtitle, &p)),
         );
 
     let mode = app.controller.state.draft.mode;
-    let mut modes = div().flex().gap_2();
-    for (value, label) in [
-        (DownloadMode::Video, s.mode_video),
-        (DownloadMode::Audio, s.mode_audio),
-        (DownloadMode::Thumbnail, s.mode_thumbnail),
+    let mut modes = div().flex().flex_wrap().gap_2();
+    for (value, icon_path, label, description) in [
+        (
+            DownloadMode::Video,
+            "icons/film.svg",
+            s.mode_video,
+            s.mode_video_desc,
+        ),
+        (
+            DownloadMode::Audio,
+            "icons/music.svg",
+            s.mode_audio,
+            s.mode_audio_desc,
+        ),
+        (
+            DownloadMode::Thumbnail,
+            "icons/image.svg",
+            s.mode_thumbnail,
+            s.mode_thumbnail_desc,
+        ),
     ] {
+        let selected = mode == value;
         modes = modes.child(
-            segment(
-                SharedString::from(format!("mode-{value:?}")),
-                label,
-                mode == value,
-                &p,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.controller.set_mode(value);
-                cx.notify();
-            })),
+            div()
+                .id(SharedString::from(format!("mode-{value:?}")))
+                .flex_1()
+                .min_w(px(148.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .bg(if selected {
+                    p.accent.opacity(0.13)
+                } else {
+                    p.card_alt
+                })
+                .border_1()
+                .border_color(if selected { p.accent } else { p.border })
+                .cursor_pointer()
+                .hover(move |this| {
+                    if selected {
+                        this.bg(p.accent.opacity(0.19))
+                    } else {
+                        this.bg(p.card_hover).border_color(p.accent.opacity(0.35))
+                    }
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.controller.set_mode(value);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(theme::icon(
+                            icon_path,
+                            18.,
+                            if selected { p.accent } else { p.muted },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(14.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(label),
+                        )
+                        .when(selected, |this| {
+                            this.child(theme::icon("icons/check.svg", 14., p.accent))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(15.))
+                        .text_color(p.muted)
+                        .child(description),
+                ),
         );
     }
 
@@ -101,19 +177,24 @@ pub fn configure(
     let audio_profiles = app.controller.state.draft.audio_profiles(locale);
     let video_index = app.controller.state.draft.video_profile_index;
     let audio_index = app.controller.state.draft.audio_profile_index;
+    let quality_loading = app.controller.state.quality_loading;
 
-    let mut left = div().flex().flex_col().gap_4();
-    left = left.child(modes);
+    let mut left = div().flex().flex_col().gap_4().child(modes);
     match mode {
         DownloadMode::Video => {
-            let mut quality_card = theme::card(&p).flex().flex_col().gap_2().child(
+            let mut quality_card = theme::card(&p).flex().flex_col().gap_3().child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(theme::section_title(s.quality_title, &p))
-                    .when(app.controller.state.quality_loading, |this| {
-                        this.child(theme::muted(s.loading_quality, &p))
+                    .child(div().flex_1().min_w(px(0.)).child(theme::card_heading(
+                        "icons/film.svg",
+                        s.quality_title,
+                        p.accent,
+                        &p,
+                    )))
+                    .when(quality_loading, |this| {
+                        this.child(theme::loading(s.loading_quality, &p))
                     }),
             );
             for choice in choices {
@@ -148,7 +229,12 @@ pub fn configure(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(theme::section_title(s.format_title, &p));
+                .child(theme::card_heading(
+                    "icons/download.svg",
+                    s.format_title,
+                    p.selection,
+                    &p,
+                ));
             for (index, profile) in profiles.iter().enumerate() {
                 formats = formats.child(
                     option_row(
@@ -172,7 +258,12 @@ pub fn configure(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(theme::section_title(s.audio_title, &p));
+                .child(theme::card_heading(
+                    "icons/music.svg",
+                    s.audio_title,
+                    p.accent,
+                    &p,
+                ));
             for (index, profile) in audio_profiles.iter().enumerate() {
                 card = card.child(
                     option_row(
@@ -197,7 +288,12 @@ pub fn configure(
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(theme::section_title(s.thumbnail_title, &p))
+                    .child(theme::card_heading(
+                        "icons/image.svg",
+                        s.thumbnail_title,
+                        p.selection,
+                        &p,
+                    ))
                     .child(theme::muted(s.thumbnail_hint, &p)),
             );
         }
@@ -208,13 +304,20 @@ pub fn configure(
         theme::card(&p)
             .flex()
             .flex_col()
-            .gap_2()
-            .child(theme::section_title(s.output_folder, &p))
+            .gap_3()
+            .child(theme::card_heading(
+                "icons/folder.svg",
+                s.output_folder,
+                p.warning,
+                &p,
+            ))
             .child(
                 div()
-                    .p_2()
-                    .rounded_md()
+                    .p_3()
+                    .rounded_lg()
                     .bg(p.card_alt)
+                    .border_1()
+                    .border_color(p.border)
                     .truncate()
                     .text_size(px(12.5))
                     .text_color(p.muted)
@@ -223,44 +326,49 @@ pub fn configure(
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
-                        theme::secondary_button("configure-choose", s.choose_folder, &p)
-                            .on_click(cx.listener(|this, _, _, _| this.controller.pick_folder())),
+                        theme::button_with_icon(
+                            "configure-choose",
+                            "icons/folder.svg",
+                            s.choose_folder,
+                            ButtonKind::Secondary,
+                            true,
+                            &p,
+                        )
+                        .on_click(cx.listener(|this, _, _, _| this.controller.pick_folder())),
                     )
                     .child(
-                        theme::secondary_button("configure-open", s.open_folder, &p).on_click(
-                            cx.listener(move |this, _, _, _| {
-                                this.controller.open_folder(folder.clone());
-                            }),
-                        ),
+                        theme::button_with_icon(
+                            "configure-open",
+                            "icons/external.svg",
+                            s.open_folder,
+                            ButtonKind::Secondary,
+                            true,
+                            &p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.controller.open_folder(folder.clone());
+                        })),
                     ),
             ),
     );
 
     let preview = app.preview().cloned();
     let profile = app.controller.state.draft.profile(locale);
-    let quality_label = profile.label.clone();
     let size = estimate_size(app);
     let quality_ready = mode != DownloadMode::Video || !app.controller.state.quality_loading;
     let ready = app.controller.state.deps.ytrust.available
         && !app.controller.state.deps_checking
         && !app.controller.state.probe_loading
         && quality_ready;
-    let mut download = theme::primary_button("configure-download", s.download_button, &p);
-    download = if ready {
-        download.on_click(cx.listener(|this, _, _, cx| {
-            this.controller.start_download();
-            cx.notify();
-        }))
-    } else {
-        download.opacity(0.45)
-    };
+
     let mut summary = theme::card(&p).flex().flex_col().gap_3();
     if let Some(image) = preview {
         summary = summary.child(
             div()
-                .h(px(168.))
+                .h(px(172.))
                 .w_full()
                 .rounded_lg()
                 .overflow_hidden()
@@ -274,10 +382,12 @@ pub fn configure(
     } else if thumbnail_loading {
         summary = summary.child(
             div()
-                .h(px(120.))
+                .h(px(140.))
                 .w_full()
                 .rounded_lg()
                 .bg(p.track)
+                .border_1()
+                .border_color(p.border)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -292,14 +402,16 @@ pub fn configure(
     } else {
         summary = summary.child(
             div()
-                .h(px(120.))
+                .h(px(140.))
                 .w_full()
                 .rounded_lg()
                 .bg(linear_gradient(
                     135.,
                     gpui::linear_color_stop(p.track, 0.0),
-                    gpui::linear_color_stop(p.accent.opacity(0.25), 1.0),
+                    gpui::linear_color_stop(p.accent.opacity(0.24), 1.0),
                 ))
+                .border_1()
+                .border_color(p.border)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -308,9 +420,16 @@ pub fn configure(
     }
     summary = summary
         .child(theme::section_title(s.configure_title, &p))
-        .child(theme::body(quality_label, &p));
+        .child(
+            div()
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child(profile.label.clone()),
+        );
     if !fragment_label.is_empty() {
-        summary = summary.child(theme::muted(
+        summary = summary.child(theme::meta(
             format!("{}: {fragment_label}", s.trim_title),
             &p,
         ));
@@ -320,7 +439,8 @@ pub fn configure(
         .child(theme::section_title(s.estimated_size, &p))
         .child(
             div()
-                .text_size(px(20.))
+                .text_size(px(26.))
+                .line_height(px(32.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(p.text)
                 .child(if size > 0 {
@@ -330,11 +450,26 @@ pub fn configure(
                 }),
         );
     if is_playlist {
-        summary = summary.child(theme::muted(format_videos(selected_count, locale), &p));
+        summary = summary.child(theme::meta(format_videos(selected_count, locale), &p));
     }
-    summary = summary.child(div().w_full().child(download));
+    let download = theme::button_with_icon(
+        "configure-download",
+        "icons/download.svg",
+        s.download_button,
+        ButtonKind::Primary,
+        ready,
+        &p,
+    )
+    .w_full()
+    .when(ready, |this| {
+        this.on_click(cx.listener(|this, _, _, cx| {
+            this.controller.start_download();
+            cx.notify();
+        }))
+    });
+    summary = summary.child(download);
     if !app.controller.state.deps.ytrust.available {
-        summary = summary.child(theme::body(s.missing_ytrust, &p).text_color(p.danger));
+        summary = summary.child(theme::notice("icons/alert.svg", s.missing_ytrust, p.danger));
     }
 
     div()
@@ -345,7 +480,7 @@ pub fn configure(
         .h_full()
         .overflow_y_scroll()
         .scrollbar_width(px(8.))
-        .pb_5()
+        .pb_6()
         .child(header)
         .child(
             div()
@@ -353,8 +488,8 @@ pub fn configure(
                 .flex_wrap()
                 .items_start()
                 .gap_4()
-                .child(div().flex_1().min_w(px(300.)).child(left))
-                .child(div().w(px(310.)).min_w(px(280.)).child(summary)),
+                .child(div().flex_1().min_w(px(360.)).child(left))
+                .child(div().w(px(320.)).flex_none().child(summary)),
         )
 }
 
@@ -374,15 +509,20 @@ fn advanced_tracks(
     let mut card = theme::card(p)
         .flex()
         .flex_col()
-        .gap_2()
-        .child(theme::section_title(
+        .gap_3()
+        .child(theme::card_heading(
+            "icons/music.svg",
             if show_subs {
                 s.advanced
             } else {
                 s.audio_tracks_title
             },
+            p.accent,
             p,
         ));
+    if loading_tracks {
+        card = card.child(theme::loading(s.loading_tracks, p));
+    }
     if audio.len() > 1 {
         card = card.child(theme::section_title(s.audio_tracks_title, p));
         let mut chips = div().flex().flex_wrap().gap_2();
@@ -437,9 +577,6 @@ fn advanced_tracks(
         }
         card = card.child(chips);
     }
-    if loading_tracks {
-        card = card.child(theme::loading(s.loading_tracks, p));
-    }
     if let Some(error) = tracks_error {
         card = card.child(theme::notice("icons/alert.svg", error, p.warning));
     }
@@ -487,8 +624,13 @@ fn fragment_card(
     let mut card = theme::card(p)
         .flex()
         .flex_col()
-        .gap_2()
-        .child(theme::section_title(s.trim_title, p));
+        .gap_3()
+        .child(theme::card_heading(
+            "icons/scissors.svg",
+            s.trim_title,
+            p.warning,
+            p,
+        ));
     if is_playlist {
         return card
             .child(theme::notice(
@@ -517,7 +659,7 @@ fn fragment_card(
             cx.notify();
         }))
     } else {
-        from_url.opacity(0.5)
+        from_url.opacity(0.45)
     };
     let custom = segment(
         "fragment-custom",
@@ -547,18 +689,21 @@ fn fragment_card(
         card = card.child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(110.)).child(start))
+                .child(div().w(px(112.)).child(start))
                 .child(theme::muted("—", p))
-                .child(div().w(px(110.)).child(end))
-                .child(theme::muted(s.trim_hint, p)),
+                .child(div().w(px(112.)).child(end))
+                .child(theme::meta(s.trim_hint, p)),
         );
+    } else {
+        card = card.child(theme::meta(s.trim_hint, p));
     }
     if let Some(error) = error {
         card = card.child(theme::notice("icons/alert.svg", error, p.warning));
     } else if !label.is_empty() {
-        card = card.child(theme::muted(format!("{}: {label}", s.trim_title), p));
+        card = card.child(theme::meta(format!("{}: {label}", s.trim_title), p));
     }
     card.into_any_element()
 }

@@ -291,19 +291,18 @@ impl PartialCleanup {
     fn is_preexisting(&self, path: &Path) -> bool {
         self.before.contains(path)
     }
-}
 
-impl Drop for PartialCleanup {
-    fn drop(&mut self) {
-        if !self.cancel.is_cancelled() {
-            return;
-        }
+    /// Removes artifacts produced by a failed attempt without touching files
+    /// that already existed before the download started.
+    fn cleanup_now(&mut self) {
         let (pid, tracked) = {
-            let state = self
+            let mut state = self
                 .tracked
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (state.pid, state.paths.clone())
+            let snapshot = (state.pid, state.paths.clone());
+            state.paths.clear();
+            snapshot
         };
         cleanup_partial_artifacts(
             &self.dir,
@@ -314,6 +313,14 @@ impl Drop for PartialCleanup {
             &self.before,
             &tracked,
         );
+    }
+}
+
+impl Drop for PartialCleanup {
+    fn drop(&mut self) {
+        if self.cancel.is_cancelled() {
+            self.cleanup_now();
+        }
     }
 }
 
@@ -541,7 +548,7 @@ async fn run_one(
         formats.push(String::new());
     }
     let tracked = Arc::new(Mutex::new(TrackedArtifacts::default()));
-    let partial_cleanup = PartialCleanup::new(
+    let mut partial_cleanup = PartialCleanup::new(
         output_dir,
         url,
         scope_prefix.map(str::to_owned),
@@ -550,6 +557,7 @@ async fn run_one(
     );
     let mut progress = ProgressState {
         tracked: tracked.clone(),
+        output_root: Some(output_dir.to_path_buf()),
         ..ProgressState::default()
     };
     let mut last_result: Result<(), String> = Err("download failed".to_owned());
@@ -603,6 +611,7 @@ async fn run_one(
         .await;
         if let Err(err) = result {
             last_result = Err(err.to_string());
+            partial_cleanup.cleanup_now();
             continue;
         }
         if request.profile.mode == DownloadMode::Audio {
@@ -618,10 +627,12 @@ async fn run_one(
                 .filter(|file| file.kind == "audio")
                 .count();
             if requested > 1 && produced < requested {
-                return Err(volvid_i18n::strings(request.locale)
+                let message = volvid_i18n::strings(request.locale)
                     .audio_tracks_missing
                     .replacen("%d", &produced.to_string(), 1)
-                    .replacen("%d", &requested.to_string(), 1));
+                    .replacen("%d", &requested.to_string(), 1);
+                partial_cleanup.cleanup_now();
+                return Err(message);
             }
             if let Some(first) = progress.done_files.iter().find(|file| file.kind == "audio") {
                 progress.output_path = first.path.clone();
@@ -630,6 +641,7 @@ async fn run_one(
         let mut output_path = progress.output_path.clone();
         if output_path.as_os_str().is_empty() {
             last_result = Err("downloaded file path is unknown".to_owned());
+            partial_cleanup.cleanup_now();
             continue;
         }
         if !output_path.is_file() {
@@ -637,9 +649,21 @@ async fn run_one(
                 "downloaded file is missing: {}",
                 output_path.display()
             ));
+            partial_cleanup.cleanup_now();
             continue;
         }
         track_path(&progress, &output_path);
+        if request.profile.needs_video_transcode() {
+            send(
+                tx,
+                DlUpdate {
+                    event_type: DlEventType::Proc,
+                    slot,
+                    text: volvid_i18n::strings(request.locale).transcoding.to_owned(),
+                    ..DlUpdate::default()
+                },
+            );
+        }
         match transcode_video(
             &paths,
             &deps,
@@ -657,6 +681,7 @@ async fn run_one(
             Ok(None) => {}
             Err(err) => {
                 last_result = Err(err.to_string());
+                partial_cleanup.cleanup_now();
                 continue;
             }
         }
@@ -671,6 +696,17 @@ async fn run_one(
                     }
                 }
             }
+        }
+        if request.profile.mode == DownloadMode::Video && !request.profile.audio_langs.is_empty() {
+            send(
+                tx,
+                DlUpdate {
+                    event_type: DlEventType::Proc,
+                    slot,
+                    text: volvid_i18n::strings(request.locale).retagging.to_owned(),
+                    ..DlUpdate::default()
+                },
+            );
         }
         if request.profile.mode == DownloadMode::Video
             && !request.profile.audio_langs.is_empty()
@@ -697,6 +733,9 @@ async fn run_one(
         }
         return Ok(());
     }
+    if last_result.is_err() {
+        partial_cleanup.cleanup_now();
+    }
     last_result
 }
 
@@ -713,6 +752,35 @@ struct ProgressState {
     extra_files: Vec<PathBuf>,
     done_files: Vec<DoneFile>,
     tracked: Arc<Mutex<TrackedArtifacts>>,
+    output_root: Option<PathBuf>,
+}
+
+impl ProgressState {
+    /// Accepts only paths inside the job's output directory. Paths come from
+    /// an external process and are later used for cleanup, so they must never
+    /// point outside the folder the user selected.
+    fn resolve_reported_path(&self, raw: &str) -> Option<PathBuf> {
+        let raw_path = Path::new(raw);
+        if raw_path.as_os_str().is_empty() {
+            return None;
+        }
+        let candidate = match (&self.output_root, raw_path.is_absolute()) {
+            (Some(root), false) => root.join(raw_path),
+            _ => raw_path.to_path_buf(),
+        };
+        let candidate = normalize_lexically(&clean_abs(candidate));
+        if let Some(root) = &self.output_root
+            && !candidate.starts_with(normalize_lexically(&clean_abs(root.clone())))
+        {
+            tracing::warn!(
+                path = %candidate.display(),
+                root = %root.display(),
+                "ignored a download file reported outside the output directory"
+            );
+            return None;
+        }
+        Some(candidate)
+    }
 }
 
 async fn run_ytrust_download(
@@ -854,10 +922,12 @@ fn handle_line(
             }
         }
         Some("file") => {
-            let Some(path) = value.get("path").and_then(Value::as_str) else {
+            let Some(raw_path) = value.get("path").and_then(Value::as_str) else {
                 return;
             };
-            let path = PathBuf::from(path);
+            let Some(path) = progress.resolve_reported_path(raw_path) else {
+                return;
+            };
             match value.get("kind").and_then(Value::as_str) {
                 Some("subtitle") => {
                     progress.extra_files.push(path.clone());
@@ -871,13 +941,12 @@ fn handle_line(
             }
         }
         Some("done") => {
-            let Some(path) = value.get("filepath").and_then(Value::as_str) else {
+            let Some(raw_path) = value.get("filepath").and_then(Value::as_str) else {
                 return;
             };
-            if path.is_empty() {
+            let Some(path) = progress.resolve_reported_path(raw_path) else {
                 return;
-            }
-            let path = PathBuf::from(path);
+            };
             let kind = value
                 .get("kind")
                 .and_then(Value::as_str)
@@ -911,6 +980,24 @@ fn handle_line(
         }
         _ => {}
     }
+}
+
+/// Resolves `.` and `..` without touching the filesystem. `std::path::absolute`
+/// keeps `..` segments, which would let a reported path escape a prefix check.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 fn event_i64(value: &Value, key: &str) -> i64 {
@@ -1259,6 +1346,61 @@ mod tests {
             &before,
             std::slice::from_ref(&preexisting),
         );
+        assert!(preexisting.exists());
+    }
+
+    #[test]
+    fn ignores_reported_files_outside_output_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut progress = ProgressState {
+            output_root: Some(dir.path().to_path_buf()),
+            ..ProgressState::default()
+        };
+        let inside = dir.path().join("video.en.srt");
+        let outside = dir.path().join("..").join("escape.srt");
+        for path in [&inside, &outside] {
+            handle_line(
+                ProcessLine {
+                    stdout: true,
+                    text: serde_json::json!({
+                        "event": "file",
+                        "kind": "subtitle",
+                        "path": path.to_string_lossy(),
+                    })
+                    .to_string(),
+                },
+                0,
+                Locale::En,
+                &tx,
+                &mut progress,
+            );
+        }
+        assert_eq!(progress.extra_files, vec![inside]);
+    }
+
+    #[test]
+    fn failed_attempt_cleanup_removes_new_artifacts_but_keeps_preexisting_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let preexisting = dir.path().join("Video [id].mp4");
+        std::fs::write(&preexisting, b"user data").unwrap();
+        let cancel = CancellationToken::new();
+        let tracked = Arc::new(Mutex::new(TrackedArtifacts::default()));
+        let mut guard = PartialCleanup::new(
+            dir.path(),
+            "https://youtu.be/id",
+            None,
+            &cancel,
+            tracked.clone(),
+        );
+        let part = dir.path().join("Video [id].mp4.1234.part");
+        let output = dir.path().join("Video [id].en.mp3");
+        std::fs::write(&part, b"partial").unwrap();
+        std::fs::write(&output, b"new output").unwrap();
+        tracked.lock().unwrap().paths.push(output.clone());
+        guard.cleanup_now();
+        assert!(!part.exists());
+        assert!(!output.exists());
         assert!(preexisting.exists());
     }
 

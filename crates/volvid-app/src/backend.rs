@@ -122,9 +122,7 @@ impl Backend {
             }
             sink.send(AppEvent::Deps(deps.clone()));
             let enriched = engine.enrich_deps(deps, None).await;
-            let enriched = engine
-                .enrich_latest_versions(enriched, force_latest, None)
-                .await;
+            let enriched = engine.enrich_latest_versions(enriched, force_latest).await;
             if generation == generation_state.load(Ordering::SeqCst) {
                 sink.send(AppEvent::DepsEnriched(enriched));
             }
@@ -241,59 +239,65 @@ impl Backend {
                 });
             };
 
-            let probe = async {
-                let result = engine.probe_media(&probe_url, Some(cancel.clone())).await;
-                let quality = single_quality
-                    .then(|| {
-                        result
-                            .as_ref()
-                            .ok()
-                            .and_then(|probe| engine.quality_from_probe(probe).ok())
-                    })
-                    .flatten();
-                let thumbnail_url = result
+            let jobs = async {
+                let probe_result = engine.probe_media(&probe_url, Some(cancel.clone())).await;
+                let known_probe = probe_result.as_ref().ok().cloned();
+                let thumbnail_url = known_probe
                     .as_ref()
-                    .ok()
                     .map(|probe| probe.thumbnail.clone())
                     .unwrap_or_default();
                 sink.send(AppEvent::Probe {
                     op,
-                    result: result.map_err(|err| err.to_string()),
+                    result: probe_result.map_err(|err| err.to_string()),
                 });
-                if single_quality {
-                    sink.send(AppEvent::Quality {
-                        op,
-                        result: quality.ok_or_else(|| "quality scan failed".to_owned()),
-                    });
-                }
-                if !thumbnail_url.is_empty()
-                    && !cancel.is_cancelled()
-                    && preview_url.as_deref() != Some(thumbnail_url.as_str())
-                {
-                    let result = engine
-                        .fetch_thumbnail(&thumbnail_url, 960, Some(cancel.clone()))
-                        .await
-                        .map_err(|err| err.to_string());
-                    sink.send(AppEvent::Thumbnail {
-                        op,
-                        stage: ThumbnailStage::Full,
-                        result,
-                    });
-                }
+
+                let quality = async {
+                    if single_quality {
+                        known_probe
+                            .as_ref()
+                            .ok_or_else(|| "quality scan failed".to_owned())
+                            .and_then(|probe| {
+                                engine
+                                    .quality_from_probe(probe)
+                                    .map_err(|err| err.to_string())
+                            })
+                    } else {
+                        engine
+                            .resolve_quality(
+                                &quality_urls,
+                                known_probe
+                                    .as_ref()
+                                    .map(|probe| (probe_url.as_str(), probe)),
+                                Some(cancel.clone()),
+                            )
+                            .await
+                            .map_err(|err| err.to_string())
+                    }
+                };
+                let full_thumbnail = async {
+                    if !thumbnail_url.is_empty()
+                        && !cancel.is_cancelled()
+                        && preview_url.as_deref() != Some(thumbnail_url.as_str())
+                    {
+                        let result = engine
+                            .fetch_thumbnail(&thumbnail_url, 960, Some(cancel.clone()))
+                            .await
+                            .map_err(|err| err.to_string());
+                        sink.send(AppEvent::Thumbnail {
+                            op,
+                            stage: ThumbnailStage::Full,
+                            result,
+                        });
+                    }
+                };
+                let (quality, ()) = tokio::join!(quality, full_thumbnail);
+                sink.send(AppEvent::Quality {
+                    op,
+                    result: quality,
+                });
             };
 
-            let quality = async {
-                if single_quality {
-                    return;
-                }
-                let result = engine
-                    .resolve_quality(&quality_urls, Some(cancel.clone()))
-                    .await
-                    .map_err(|err| err.to_string());
-                sink.send(AppEvent::Quality { op, result });
-            };
-
-            tokio::join!(preview, probe, quality);
+            tokio::join!(preview, jobs);
             if let Ok(mut cancels) = metadata.lock() {
                 cancels.remove(&op);
             }

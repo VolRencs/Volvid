@@ -114,7 +114,7 @@ fn manifest_to_info(
     let Some(asset) = manifest.assets.get(platform) else {
         bail!("release {latest} has no build for {platform} yet; it may still be uploading");
     };
-    if !valid_update_url(&asset.url, asset_name) {
+    if !valid_update_url(&asset.url, asset_name, &latest) {
         bail!("release {latest} contains an invalid download URL for {platform}");
     }
     let size = asset
@@ -157,19 +157,21 @@ async fn check_api(client: &reqwest::Client) -> Result<Option<UpdateInfo>> {
         .get("browser_download_url")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !valid_update_url(url, asset_name) {
+    if !valid_update_url(url, asset_name, &latest) {
         bail!("release {latest} contains an invalid download URL");
     }
-    let size = asset.get("size").and_then(Value::as_u64);
-    if size == Some(0) {
-        bail!("release {latest} contains an empty build");
-    }
-    let sha256 = normalize_sha256(asset.get("digest").and_then(Value::as_str))?;
+    let size = asset
+        .get("size")
+        .and_then(Value::as_u64)
+        .filter(|size| *size > 0)
+        .with_context(|| format!("release {latest} is missing the build size"))?;
+    let sha256 = normalize_sha256(asset.get("digest").and_then(Value::as_str))?
+        .with_context(|| format!("release {latest} is missing the build SHA-256 checksum"))?;
     Ok(Some(UpdateInfo {
         latest,
         download_url: url.trim().to_owned(),
-        sha256,
-        size,
+        sha256: Some(sha256),
+        size: Some(size),
     }))
 }
 
@@ -217,7 +219,7 @@ fn update_asset_name() -> &'static str {
     }
 }
 
-fn valid_update_url(raw: &str, asset_name: &str) -> bool {
+fn valid_update_url(raw: &str, asset_name: &str, version: &str) -> bool {
     let Ok(url) = Url::parse(raw.trim()) else {
         return false;
     };
@@ -228,11 +230,27 @@ fn valid_update_url(raw: &str, asset_name: &str) -> bool {
     {
         return false;
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return false;
     }
     let path = url.path().trim_start_matches('/');
-    path.starts_with(RELEASE_PATH_PREFIX) && path.rsplit('/').next() == Some(asset_name)
+    let Some(rest) = path.strip_prefix(RELEASE_PATH_PREFIX) else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let Some(tag) = parts.next() else {
+        return false;
+    };
+    let Some(file) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && file == asset_name
+        && (tag == version || tag.strip_prefix('v') == Some(version))
 }
 
 fn version_gt(a: &str, b: &str) -> bool {
@@ -253,8 +271,11 @@ pub async fn apply_update(
     if info.download_url.trim().is_empty() {
         bail!("update info is empty");
     }
-    if !valid_update_url(&info.download_url, update_asset_name()) {
+    if !valid_update_url(&info.download_url, update_asset_name(), &info.latest) {
         bail!("invalid update URL");
+    }
+    if info.sha256.is_none() || info.size.is_none() {
+        bail!("update metadata is missing verification data");
     }
     if !version_gt(&info.latest, env!("CARGO_PKG_VERSION")) {
         bail!("already running the latest version");
@@ -853,12 +874,33 @@ mod tests {
     fn validates_github_update_urls() {
         assert!(valid_update_url(
             "https://github.com/VolRencs/Volvid/releases/download/v8.0.0/Volvid",
-            "Volvid"
+            "Volvid",
+            "8.0.0"
         ));
-        assert!(!valid_update_url("https://example.com/Volvid", "Volvid"));
+        assert!(valid_update_url(
+            "https://github.com/VolRencs/Volvid/releases/download/8.1.3/Volvid.exe",
+            "Volvid.exe",
+            "8.1.3"
+        ));
+        assert!(!valid_update_url(
+            "https://example.com/Volvid",
+            "Volvid",
+            "8.0.0"
+        ));
         assert!(!valid_update_url(
             "https://github.com/VolRencs/Volvid/releases/download/8.1.3/Volvid.exe",
-            "Volvid"
+            "Volvid",
+            "8.1.3"
+        ));
+        assert!(!valid_update_url(
+            "https://github.com/VolRencs/Volvid/releases/download/8.1.4/Volvid",
+            "Volvid",
+            "8.1.3"
+        ));
+        assert!(!valid_update_url(
+            "https://github.com/VolRencs/Volvid/releases/download/8.1.3/Volvid?download=1",
+            "Volvid",
+            "8.1.3"
         ));
     }
 
@@ -947,6 +989,27 @@ mod tests {
 
         std::fs::write(&path, b"not an executable").unwrap();
         assert!(verify_executable_format(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn refuses_update_metadata_without_verification_data() {
+        let info = UpdateInfo {
+            latest: "9.9.9".to_owned(),
+            download_url: "https://github.com/VolRencs/Volvid/releases/download/9.9.9/Volvid"
+                .to_owned(),
+            sha256: None,
+            size: None,
+        };
+        let client = reqwest::Client::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let result = apply_update(&client, &info, volvid_core::Locale::En, None, tx).await;
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("verification data")
+        );
     }
 
     #[tokio::test]

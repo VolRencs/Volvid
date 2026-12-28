@@ -147,7 +147,7 @@ impl Engine {
         deps: CheckDepsResult,
         cancel: Option<CancellationToken>,
     ) -> CheckDepsResult {
-        let enriched = enrich_deps(deps, cancel).await;
+        let enriched = enrich_deps(&self.paths, deps, cancel).await;
         if let Ok(mut cache) = self.deps_cache.write() {
             *cache = Some((Instant::now(), enriched.clone()));
         }
@@ -160,7 +160,6 @@ impl Engine {
         &self,
         mut deps: CheckDepsResult,
         force: bool,
-        _cancel: Option<CancellationToken>,
     ) -> CheckDepsResult {
         let cached = if force {
             None
@@ -322,10 +321,11 @@ impl Engine {
     pub async fn resolve_quality(
         &self,
         urls: &[String],
+        known_probe: Option<(&str, &MediaProbe)>,
         cancel: Option<CancellationToken>,
     ) -> Result<Vec<QualityChoice>> {
         let deps = self.runtime_deps().await;
-        resolve_quality_choices(&deps, urls, cancel).await
+        resolve_quality_choices(&deps, urls, known_probe, cancel).await
     }
 
     pub async fn download(

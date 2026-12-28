@@ -9,9 +9,9 @@ members = [
 ]
 
 [workspace.package]
-version = "8.2.0"
+version = "8.3.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/VolRencs/Volvid"
 authors = ["VolRen"]
@@ -32,46 +32,36 @@ volvid-app = { path = "crates/volvid-app" }
 
 anyhow = "1.0.105"
 directories = "6.0.0"
-flate2 = "1.1.11"
+flate2 = "1.2.0"
 futures-util = "0.3.34"
-gpui = "0.2.2"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", default-features = false }
 hex = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
-jiff = "1.1.0"
-process-wrap = { version = "11.0.0", features = ["tokio1", "creation-flags"] }
+jiff = "1.1.1"
+process-wrap = { version = "11.1.0", features = ["tokio1", "creation-flags"] }
 reqwest = { version = "0.13.5", features = ["json", "stream", "rustls"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "common-controls-v6"] }
 semver = "1.0.28"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
-smallvec = "1.16.6"
-tar = "0.4.46"
+tar = "0.4.47"
 tempfile = "3.27.0"
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync", "fs", "signal"] }
+thiserror = "2.0.27"
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync", "fs", "signal"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 toml = "1.2.3"
-tracing = "0.1.44"
-tracing-appender = "0.2.5"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+tracing = "0.1.45"
+tracing-appender = "0.2.6"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 unicode-segmentation = "1.14.0"
 url = "2.5.9"
 which = "8.0.7"
 windows = { version = "0.101.0", features = ["Win32_System_Threading"] }
 winresource = "0.1.34"
 xz2 = "0.1.7"
-zip = "9.9.0"
-
-# xattr 0.2.3 predates libc's removal of ENOATTR on Linux. GPUI's HTTP client
-# pulls it in through zed-async-tar, so keep a locally patched copy.
-#
-# proc-macro-error2 2.0.1 (the newest release) re-exports a private
-# `proc_macro` extern crate, which is a future hard error. GPUI pulls it in
-# through stacksafe 0.1; keep a forward-compatible local copy.
-[patch.crates-io]
-xattr = { path = "vendor/xattr" }
-proc-macro-error2 = { path = "vendor/proc-macro-error2" }
+zip = "9.10.1"
 
 [profile.release]
 codegen-units = 1

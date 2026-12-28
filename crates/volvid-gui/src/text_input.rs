@@ -171,7 +171,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
 
         if event.click_count >= 3 {
             self.is_selecting = false;
@@ -281,18 +281,7 @@ impl TextInput {
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-
-        for ch in self.content.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-
-        utf8_offset
+        utf16_to_utf8(&self.content, offset)
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
@@ -332,6 +321,21 @@ impl TextInput {
             .find_map(|(idx, _)| (idx > offset).then_some(idx))
             .unwrap_or(self.content.len())
     }
+}
+
+/// Converts a UTF-16 code-unit offset inside `text` to a UTF-8 byte offset,
+/// clamping past the end of the string and never splitting a scalar value.
+fn utf16_to_utf8(text: &str, offset: usize) -> usize {
+    let mut utf8_offset = 0;
+    let mut utf16_count = 0;
+    for ch in text.chars() {
+        if utf16_count >= offset {
+            break;
+        }
+        utf16_count += ch.len_utf16();
+        utf8_offset += ch.len_utf8();
+    }
+    utf8_offset
 }
 
 /// Range of the space-delimited token at `offset`, used by double-click selection.
@@ -461,10 +465,15 @@ impl EntityInputHandler for TextInput {
         } else {
             self.marked_range = None;
         }
+        // `new_selected_range_utf16` is relative to `new_text`, not to the
+        // whole input. Mapping it against `self.content` would move the caret
+        // into unrelated text while an IME composition is active.
         self.selected_range = new_selected_range_utf16
             .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .map(|new_range| range.start + new_range.start..range.start + new_range.end)
+            .map(|new_range| {
+                range.start + utf16_to_utf8(new_text, new_range.start)
+                    ..range.start + utf16_to_utf8(new_text, new_range.end)
+            })
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
 
         cx.notify();
@@ -515,14 +524,6 @@ struct PrepaintState {
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
     scroll_offset: Pixels,
-}
-
-impl IntoElement for TextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for TextElement {
@@ -681,6 +682,8 @@ impl Element for TextElement {
         line.paint(
             point(bounds.left() - prepaint.scroll_offset, bounds.origin.y),
             window.line_height(),
+            gpui::TextAlign::Left,
+            None,
             window,
             cx,
         )
@@ -817,6 +820,19 @@ mod selection_tests {
         assert_eq!(token_range("", 0), 0..0);
         assert_eq!(token_range("   ", 2), 2..2);
     }
+
+    #[test]
+    fn maps_utf16_offsets_inside_composed_text() {
+        use super::utf16_to_utf8;
+
+        assert_eq!(utf16_to_utf8("hello", 0), 0);
+        assert_eq!(utf16_to_utf8("hello", 5), 5);
+        assert_eq!(utf16_to_utf8("привет", 2), 4);
+        assert_eq!(utf16_to_utf8("😀x", 2), 4);
+        assert_eq!(utf16_to_utf8("😀x", 3), 5);
+        // An offset inside a surrogate pair clamps after the complete scalar.
+        assert_eq!(utf16_to_utf8("😀x", 1), 4);
+    }
 }
 
 #[cfg(all(test, not(target_os = "windows")))]
@@ -839,15 +855,12 @@ mod tests {
     // GPUI's window-based test harness hangs on headless Windows runners.
     #[gpui::test]
     fn select_all_and_delete(cx: &mut gpui::TestAppContext) {
-        let window = cx.update(|cx| {
-            bind_keys(cx);
-            cx.open_window(Default::default(), |window, cx| {
-                let input = cx.new(|cx| TextInput::new("hello", "Type here", style(), cx));
-                let handle = input.read(cx).handle();
-                window.focus(&handle);
-                input
-            })
-            .unwrap()
+        cx.update(bind_keys);
+        let window = cx.add_window(|window, cx| {
+            let input = TextInput::new("hello", "Type here", style(), cx);
+            let handle = input.handle();
+            window.focus(&handle, cx);
+            input
         });
         cx.run_until_parked();
         cx.simulate_keystrokes(*window, "ctrl-a backspace");

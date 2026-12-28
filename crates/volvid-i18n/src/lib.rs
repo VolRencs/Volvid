@@ -23,6 +23,9 @@ define_strings! {
 
     home_title: "Download video & music from YouTube", "Скачивайте видео и музыку с YouTube";
     home_subtitle: "Paste a link, choose what you want, and Volvid handles the rest.", "Вставьте ссылку, выберите формат — остальное Volvid сделает сам.";
+    home_hint: "Works with videos, Shorts, live streams, playlists and YouTube Music.", "Поддерживает видео, Shorts, трансляции, плейлисты и YouTube Music.";
+    sidebar_ready: "Ready to download", "Готово к загрузке";
+    sidebar_setup: "Setup required", "Нужна настройка";
     url_placeholder: "https://www.youtube.com/watch?v=...", "https://www.youtube.com/watch?v=...";
     paste: "Paste", "Вставить";
     analyze: "Analyze", "Анализировать";
@@ -91,7 +94,6 @@ define_strings! {
     remaining: "left", "осталось";
 
     playlist_title: "Playlist", "Плейлист";
-    videos_count: "%d videos", "%d видео";
     selected_count: "Selected %d / %d", "Выбрано %d / %d";
     filter_placeholder: "Filter by title", "Фильтр по названию";
     select_all: "Select all", "Выбрать все";
@@ -111,6 +113,9 @@ define_strings! {
     mode_video: "Video", "Видео";
     mode_audio: "Audio", "Аудио";
     mode_thumbnail: "Thumbnail", "Превью";
+    mode_video_desc: "MP4, WebM or MKV up to 4K", "MP4, WebM или MKV до 4K";
+    mode_audio_desc: "MP3, M4A, Opus or FLAC", "MP3, M4A, Opus или FLAC";
+    mode_thumbnail_desc: "Save the cover image", "Сохранить обложку";
     quality_title: "Quality", "Качество";
     best_quality: "Best quality (HD · 4K)", "Лучшее качество (HD · 4K)";
     economy_quality: "Economy quality (360p)", "Экономичное качество (360p)";
@@ -156,7 +161,10 @@ define_strings! {
     audio_flac: "FLAC Lossless", "FLAC Lossless";
 
     queue: "Queue", "Очередь";
+    queue_in_progress: "In progress", "В процессе";
+    queue_finished: "Finished", "Завершённые";
     no_downloads: "No downloads in the queue.", "В очереди нет загрузок.";
+    no_downloads_hint: "Paste a YouTube link on the home screen to start.", "Вставьте ссылку на YouTube на главной, чтобы начать.";
     completed: "Completed", "Завершено";
     failed: "Failed", "Ошибки";
     queued: "Queued", "В очереди";
@@ -170,7 +178,9 @@ define_strings! {
     history_title: "History", "История";
     session_history: "Session history", "История сессии";
     clear_history: "Clear history", "Очистить историю";
-    job_items: "%d items", "%d файлов";
+    clear_history_title: "Clear download history?", "Очистить историю загрузок?";
+    clear_history_warning: "The list of finished downloads will be removed. Files on disk will not be deleted.", "Список завершённых загрузок будет удалён. Файлы на диске останутся.";
+    history_showing_last: "Showing the latest %d of %d entries.", "Показаны последние %d из %d записей.";
 
     search_title: "Search YouTube", "Поиск YouTube";
     search_prompt: "Enter a video title or keywords", "Введите название видео или ключевые слова";
@@ -212,6 +222,7 @@ define_strings! {
     config_save_failed: "Could not save settings", "Не удалось сохранить настройки";
 
     settings_title: "Settings", "Настройки";
+    settings_subtitle: "Appearance, storage, dependencies and updates.", "Оформление, папки, зависимости и обновления.";
     logs: "Logs", "Логи";
     open_logs: "Open logs", "Открыть логи";
     config_dir: "Config directory", "Каталог конфигурации";
@@ -220,9 +231,11 @@ define_strings! {
     latest_version: "Latest version", "Последняя версия";
     check_now: "Check now", "Проверить сейчас";
     updating: "Updating…", "Обновляю…";
+    transcoding: "Transcoding video", "Транскодирование видео";
+    retagging: "Tagging audio languages", "Разметка языков аудио";
+    update_unverified: "The update metadata has no checksum. Download the new version from GitHub.", "В метаданных обновления нет контрольной суммы. Скачайте новую версию с GitHub.";
     history_save_failed: "Could not save history", "Не удалось сохранить историю";
     paused_count: "Paused %d", "На паузе %d";
-    failed_items: "%d failed", "%d с ошибкой";
     status_active: "active", "активно";
     status_not_found: "not found", "не найдено";
     status_no_profile: "no usable profile", "нет подходящего профиля";
@@ -306,6 +319,12 @@ pub fn update_error_text(message: &str, locale: Locale) -> String {
         s.update_assets_missing.to_owned()
     } else if lower.contains("no build for") {
         s.update_unsupported.to_owned()
+    } else if lower.contains("missing verification data")
+        || lower.contains("missing the build sha-256")
+        || lower.contains("missing the build size")
+        || lower.contains("missing a sha-256")
+    {
+        s.update_unverified.to_owned()
     } else if lower.contains("sha256 mismatch")
         || lower.contains("wrong size")
         || lower.contains("not a windows executable")

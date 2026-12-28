@@ -29,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
         probe.thumbnail
     );
     let choices = engine
-        .resolve_quality(std::slice::from_ref(&url), None)
+        .resolve_quality(std::slice::from_ref(&url), None, None)
         .await?;
     if !probe.thumbnail.is_empty() {
         match engine.fetch_bytes(&probe.thumbnail).await {

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use gpui::{
@@ -14,7 +15,7 @@ use crate::text_input::TextInput;
 use crate::theme::{self, Palette};
 use volvid_app::{Controller, Route, ToastKind};
 
-const SIDEBAR_WIDTH: f32 = 216.0;
+const SIDEBAR_WIDTH: f32 = 236.0;
 const TOAST_LIFETIME: Duration = Duration::from_secs(7);
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 
@@ -40,6 +41,7 @@ pub struct VolvidApp {
     job_images: HashMap<u64, (u64, Arc<gpui::RenderImage>)>,
     pub(crate) playlist_scroll: UniformListScrollHandle,
     pub(crate) playlist_drag: Option<Point<Pixels>>,
+    restart_result: Option<Receiver<Result<(), String>>>,
 }
 
 impl VolvidApp {
@@ -98,6 +100,7 @@ impl VolvidApp {
             job_images: HashMap::new(),
             playlist_scroll: UniformListScrollHandle::new(),
             playlist_drag: None,
+            restart_result: None,
         };
 
         cx.spawn(async move |weak, cx| {
@@ -106,6 +109,7 @@ impl VolvidApp {
                 if weak
                     .update(cx, |this, cx| {
                         let changed = this.controller.poll();
+                        let restart_changed = this.poll_restart(cx);
                         let inputs_changed = this.sync_all_inputs(cx);
                         let toast_expired = this
                             .controller
@@ -134,7 +138,13 @@ impl VolvidApp {
                                 .restart_at
                                 .is_some_and(|at| std::time::Instant::now() >= at);
                         this.sync_images();
-                        if changed || inputs_changed || toast_expired || animating || restart_due {
+                        if changed
+                            || restart_changed
+                            || inputs_changed
+                            || toast_expired
+                            || animating
+                            || restart_due
+                        {
                             cx.notify();
                         }
                     })
@@ -188,6 +198,9 @@ impl VolvidApp {
     }
 
     fn maybe_restart(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_result.is_some() {
+            return;
+        }
         let state = &mut self.controller.state;
         if !state.restart_pending
             || state.restarting
@@ -210,34 +223,61 @@ impl VolvidApp {
         }
         state.restarting = true;
         self.controller.save_before_restart();
-        match volvid_engine::update::spawn_restart() {
+        let (tx, rx) = mpsc::channel();
+        self.restart_result = Some(rx);
+        // Waiting for the replacement window can take several seconds. Keep
+        // that wait off the UI thread and poll for the result from the main
+        // loop, so the countdown modal stays responsive.
+        std::thread::spawn(move || {
+            let result = volvid_engine::update::spawn_restart().map_err(|err| format!("{err:#}"));
+            let _ = tx.send(result);
+        });
+        cx.notify();
+    }
+
+    /// Returns true when the restart state changed and the window needs a
+    /// repaint. On success this asks GPUI to quit; a watchdog exits the old
+    /// process if GPUI shutdown takes too long and keeps files locked.
+    fn poll_restart(&mut self, cx: &mut Context<Self>) -> bool {
+        let result = match self.restart_result.as_ref().map(Receiver::try_recv) {
+            Some(Ok(result)) => result,
+            Some(Err(mpsc::TryRecvError::Empty)) => return false,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                Err("restart task stopped unexpectedly".to_owned())
+            }
+            None => return false,
+        };
+        self.restart_result = None;
+        match result {
             Ok(()) => {
-                // The replacement has already been installed. Quit through
-                // GPUI so state is dropped normally, with a watchdog as a
-                // guarantee that the old process cannot keep files locked.
+                tracing::info!("updated Volvid is ready; closing the previous process");
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_secs(3));
                     std::process::exit(0);
                 });
                 cx.quit();
             }
-            Err(err) => {
-                let rollback = volvid_engine::update::rollback_update();
-                tracing::error!(err = ?err, rollback = ?rollback, "could not restart Volvid");
-                let message = self.s().restart_failed.to_owned();
-                self.controller.state.restarting = false;
-                self.controller.state.restart_pending = false;
-                self.controller.state.restart_at = None;
-                let suffix = rollback
-                    .err()
-                    .map(|rollback| format!(" ({rollback})"))
-                    .unwrap_or_default();
-                self.controller
-                    .state
-                    .toast(format!("{message}: {err}{suffix}"), ToastKind::Error);
-                cx.notify();
-            }
+            Err(err) => self.fail_restart(err, cx),
         }
+        true
+    }
+
+    fn fail_restart(&mut self, err: String, cx: &mut Context<Self>) {
+        let rollback = volvid_engine::update::rollback_update();
+        tracing::error!(error = %err, rollback = ?rollback, "could not restart Volvid");
+        let message = self.s().restart_failed.to_owned();
+        self.controller.state.restarting = false;
+        self.controller.state.restart_pending = false;
+        self.controller.state.restart_at = None;
+        self.controller.state.update_modal = false;
+        let suffix = rollback
+            .err()
+            .map(|rollback| format!(" ({rollback})"))
+            .unwrap_or_default();
+        self.controller
+            .state
+            .toast(format!("{message}: {err}{suffix}"), ToastKind::Error);
+        cx.notify();
     }
 
     pub(crate) fn s(&self) -> &'static volvid_i18n::Strings {
@@ -252,7 +292,7 @@ impl VolvidApp {
         self.controller.state.search_modal = true;
         self.controller.state.search_error = None;
         let handle = self.search_input.read(cx).handle();
-        window.focus(&handle);
+        window.focus(&handle, cx);
         cx.notify();
     }
 
@@ -452,16 +492,17 @@ impl VolvidApp {
             url_focused || search_focused || filter_focused || range_focused || fragment_focused;
         let modal_open = self.controller.state.search_modal
             || self.controller.state.update_modal
-            || self.controller.state.mixed_choice.is_some();
+            || self.controller.state.mixed_choice.is_some()
+            || self.controller.state.clear_history_modal;
         let keystroke = &event.keystroke;
-        let secondary = keystroke.modifiers.secondary();
+        let secondary = keystroke.modifiers.secondary(cx);
         let key = keystroke.key.as_str();
 
         if key == "enter" {
             if url_focused {
                 self.sync_url(cx);
                 self.controller.analyze_url();
-                window.focus(&self.root_focus);
+                window.focus(&self.root_focus, cx);
             } else if search_focused {
                 self.sync_search(cx);
                 self.controller.search();
@@ -482,11 +523,13 @@ impl VolvidApp {
                 if search_focused {
                     self.controller.state.search_modal = false;
                 }
-                window.focus(&self.root_focus);
+                window.focus(&self.root_focus, cx);
                 cx.notify();
                 return;
             }
-            if self.controller.state.mixed_choice.is_some() {
+            if self.controller.state.clear_history_modal {
+                self.controller.state.clear_history_modal = false;
+            } else if self.controller.state.mixed_choice.is_some() {
                 self.controller.state.mixed_choice = None;
             } else if self.controller.state.update_modal {
                 if self.controller.state.restart_pending {
@@ -524,6 +567,17 @@ impl VolvidApp {
         let route = self.controller.state.route;
         let pending = self.controller.state.pending_jobs();
         let s = self.s();
+        let deps_ready = self.controller.state.deps.ytrust.available
+            && self.controller.state.deps.ffmpeg.available;
+        let deps_checking = self.controller.state.deps_checking;
+        let status_color = if deps_ready { p.success } else { p.warning };
+        let status_label = if deps_checking {
+            s.checking
+        } else if deps_ready {
+            s.sidebar_ready
+        } else {
+            s.sidebar_setup
+        };
         let update_latest = self
             .controller
             .state
@@ -535,19 +589,20 @@ impl VolvidApp {
         } else {
             s.update_available
         };
-        let logo = "icons/volvid-logo.svg";
         let version = format!("v{}", self.controller.app_version());
 
-        let nav = |id: &'static str, label: &'static str, icon_path: &'static str, active: bool| {
-            let fill = if active {
-                linear_gradient(
-                    90.,
-                    linear_color_stop(p.accent, 0.0),
-                    linear_color_stop(p.accent_hover, 1.0),
-                )
-            } else {
-                p.panel.into()
-            };
+        let nav = |id: &'static str,
+                   label: &'static str,
+                   icon_path: &'static str,
+                   active: bool,
+                   badge: Option<usize>| {
+            let active_bg = linear_gradient(
+                90.,
+                linear_color_stop(p.accent, 0.0),
+                linear_color_stop(p.accent_hover, 1.0),
+            );
+            let inactive_bg = p.panel.into();
+            let icon_color = if active { p.on_accent } else { p.muted };
             div()
                 .id(id)
                 .h(px(44.))
@@ -557,24 +612,41 @@ impl VolvidApp {
                 .items_center()
                 .gap_3()
                 .rounded_lg()
-                .bg(fill)
+                .bg(if active { active_bg } else { inactive_bg })
                 .text_color(if active { p.on_accent } else { p.muted })
-                .text_size(px(14.5))
+                .text_size(px(14.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .cursor_pointer()
-                .hover(|this| {
+                .hover(move |this| {
                     if active {
-                        this.opacity(0.9)
+                        this.opacity(0.92)
                     } else {
                         this.bg(p.card_hover).text_color(p.text)
                     }
                 })
-                .child(theme::icon(
-                    icon_path,
-                    18.,
-                    if active { p.on_accent } else { p.muted },
-                ))
-                .child(label)
+                .child(theme::icon(icon_path, 18., icon_color))
+                .child(div().flex_1().min_w(px(0.)).child(label))
+                .when_some(badge.filter(|count| *count > 0), |this, count| {
+                    this.child(
+                        div()
+                            .min_w(px(22.))
+                            .px_1()
+                            .py(px(2.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(if active {
+                                p.on_accent.opacity(0.18)
+                            } else {
+                                p.accent
+                            })
+                            .text_color(p.on_accent)
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(count.to_string()),
+                    )
+                })
         };
 
         div()
@@ -582,102 +654,105 @@ impl VolvidApp {
             .h_full()
             .flex()
             .flex_col()
-            .p_4()
-            .gap_2()
+            .px_4()
+            .pt(px(26.))
+            .pb_4()
+            .gap_4()
             .bg(p.panel)
             .border_r_1()
-            .border_color(p.divider)
+            .border_color(p.border)
             .child(
                 div()
-                    .px_2()
-                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(theme::brand_logo(p))
                     .child(
-                        gpui::svg()
-                            .path(logo)
-                            .w(px(146.))
-                            .h(px(31.))
-                            .text_color(p.text),
-                    )
-                    .child(div().text_size(px(11.)).text_color(p.muted).child(version)),
-            )
-            .child(div().h(px(14.)))
-            .child(
-                nav(
-                    "nav-new",
-                    s.nav_new,
-                    "icons/new-download.svg",
-                    route == Route::Home,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.controller.set_route(Route::Home);
-                    cx.notify();
-                })),
-            )
-            .child(
-                nav(
-                    "nav-queue",
-                    s.nav_queue,
-                    "icons/queue.svg",
-                    route == Route::Downloads,
-                )
-                .when(pending > 0, |this| {
-                    this.child(
                         div()
-                            .px_2()
-                            .rounded_full()
-                            .bg(p.accent)
-                            .text_color(p.on_accent)
-                            .text_size(px(10.))
-                            .child(pending.to_string()),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(theme::badge(version, p.muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        nav(
+                            "nav-new",
+                            s.nav_new,
+                            "icons/new-download.svg",
+                            matches!(route, Route::Home | Route::Configure | Route::Playlist),
+                            None,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.controller.set_route(Route::Home);
+                            cx.notify();
+                        })),
                     )
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.controller.set_route(Route::Downloads);
-                    cx.notify();
-                })),
+                    .child(
+                        nav(
+                            "nav-queue",
+                            s.nav_queue,
+                            "icons/queue.svg",
+                            route == Route::Downloads,
+                            Some(pending),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.controller.set_route(Route::Downloads);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        nav(
+                            "nav-history",
+                            s.nav_history,
+                            "icons/history.svg",
+                            route == Route::Summary,
+                            None,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.controller.set_route(Route::Summary);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        nav(
+                            "nav-settings",
+                            s.nav_settings,
+                            "icons/settings.svg",
+                            route == Route::Settings,
+                            None,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.controller.set_route(Route::Settings);
+                            cx.notify();
+                        })),
+                    ),
             )
-            .child(
-                nav(
-                    "nav-history",
-                    s.nav_history,
-                    "icons/history.svg",
-                    route == Route::Summary,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.controller.set_route(Route::Summary);
-                    cx.notify();
-                })),
-            )
-            .child(
-                nav(
-                    "nav-settings",
-                    s.nav_settings,
-                    "icons/settings.svg",
-                    route == Route::Settings,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.controller.set_route(Route::Settings);
-                    cx.notify();
-                })),
-            )
+            .child(div().flex_1())
             .when_some(update_latest, |this, latest| {
                 this.child(
                     div()
                         .id("sidebar-update")
-                        .mt_2()
                         .p_3()
                         .rounded_lg()
-                        .bg(p.warning.opacity(0.12))
+                        .bg(p.warning.opacity(0.1))
                         .border_1()
-                        .border_color(p.warning.opacity(0.35))
+                        .border_color(p.warning.opacity(0.3))
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap_3()
                         .cursor_pointer()
-                        .hover(|this| this.bg(p.warning.opacity(0.2)))
-                        .child(theme::icon("icons/refresh.svg", 16., p.warning))
+                        .hover(|this| this.bg(p.warning.opacity(0.17)))
+                        .child(theme::icon_tile("icons/refresh.svg", p.warning))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.))
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -688,7 +763,7 @@ impl VolvidApp {
                                         .text_color(p.warning)
                                         .child(update_label),
                                 )
-                                .child(div().text_size(px(11.)).text_color(p.muted).child(latest)),
+                                .child(theme::meta(latest, p)),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.controller.state.update_modal = true;
@@ -696,7 +771,37 @@ impl VolvidApp {
                         })),
                 )
             })
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("sidebar-status")
+                    .p_3()
+                    .rounded_lg()
+                    .bg(p.card_alt)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_color(p.subtle)
+                    .cursor_pointer()
+                    .hover(|this| this.bg(p.card_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.controller.set_route(Route::Settings);
+                        cx.notify();
+                    }))
+                    .child(div().size(px(8.)).rounded_full().bg(status_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if deps_ready { p.muted } else { status_color })
+                            .child(status_label),
+                    )
+                    .child(theme::icon("icons/settings.svg", 14., p.subtle)),
+            )
             .into_any_element()
     }
 
@@ -721,42 +826,48 @@ impl VolvidApp {
         if toast.created.elapsed() > TOAST_LIFETIME {
             return None;
         }
-        let color = match toast.kind {
-            ToastKind::Info => p.accent,
-            ToastKind::Success => p.success,
-            ToastKind::Warn => p.warning,
-            ToastKind::Error => p.danger,
+        let (color, icon_path) = match toast.kind {
+            ToastKind::Info => (p.selection, "icons/info.svg"),
+            ToastKind::Success => (p.success, "icons/check.svg"),
+            ToastKind::Warn => (p.warning, "icons/alert.svg"),
+            ToastKind::Error => (p.danger, "icons/alert.svg"),
         };
         Some(
             div()
                 .absolute()
-                .right(px(22.))
-                .bottom(px(22.))
-                .max_w(px(460.))
+                .right(px(24.))
+                .bottom(px(24.))
+                .max_w(px(440.))
                 .p_4()
-                .rounded_lg()
+                .rounded_xl()
                 .bg(p.card)
                 .border_1()
-                .border_color(color.opacity(0.6))
+                .border_color(color.opacity(0.45))
                 .shadow_lg()
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(div().size(px(8.)).rounded_full().bg(color))
+                .child(theme::icon_tile(icon_path, color))
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .text_size(px(13.))
+                        .line_height(px(18.))
                         .text_color(p.text)
                         .child(toast.text.clone()),
                 )
                 .child(
-                    theme::ghost_button("toast-close", "×", p).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.controller.state.toast = None;
-                            cx.notify();
-                        },
-                    )),
+                    theme::icon_button(
+                        "toast-close",
+                        "icons/close.svg",
+                        theme::ButtonKind::Ghost,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.controller.state.toast = None;
+                        cx.notify();
+                    })),
                 )
                 .into_any_element(),
         )
@@ -775,13 +886,13 @@ impl Render for VolvidApp {
         self.maybe_restart(window, cx);
         let route = self.controller.state.route;
         if route != Route::Home && self.url_input.read(cx).handle().is_focused(window) {
-            window.focus(&self.root_focus);
+            window.focus(&self.root_focus, cx);
         }
         if route != Route::Playlist
             && (self.filter_input.read(cx).handle().is_focused(window)
                 || self.range_input.read(cx).handle().is_focused(window))
         {
-            window.focus(&self.root_focus);
+            window.focus(&self.root_focus, cx);
         }
         if route != Route::Configure
             && (self
@@ -791,16 +902,17 @@ impl Render for VolvidApp {
                 .is_focused(window)
                 || self.fragment_end_input.read(cx).handle().is_focused(window))
         {
-            window.focus(&self.root_focus);
+            window.focus(&self.root_focus, cx);
         }
         if !self.controller.state.search_modal
             && self.search_input.read(cx).handle().is_focused(window)
         {
-            window.focus(&self.root_focus);
+            window.focus(&self.root_focus, cx);
         }
         let blocking_modal = self.controller.state.search_modal
             || self.controller.state.update_modal
-            || self.controller.state.mixed_choice.is_some();
+            || self.controller.state.mixed_choice.is_some()
+            || self.controller.state.clear_history_modal;
         if blocking_modal
             && (self.url_input.read(cx).handle().is_focused(window)
                 || self.search_input.read(cx).handle().is_focused(window)
@@ -813,7 +925,7 @@ impl Render for VolvidApp {
                     .is_focused(window)
                 || self.fragment_end_input.read(cx).handle().is_focused(window))
         {
-            window.focus(&self.root_focus);
+            window.focus(&self.root_focus, cx);
         }
         let p = self.palette(window.appearance());
 
@@ -840,7 +952,7 @@ impl Render for VolvidApp {
                         .flex_1()
                         .h_full()
                         .overflow_hidden()
-                        .p(px(24.))
+                        .p(px(26.))
                         .child(page),
                 ),
             )
@@ -897,7 +1009,7 @@ fn preview_image(image: &volvid_engine::PreviewImage) -> Option<Arc<gpui::Render
     let buffer =
         image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(image.width, image.height, bgra)?;
     let frame = image::Frame::new(buffer);
-    Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![frame])))
+    Some(Arc::new(gpui::RenderImage::new([frame])))
 }
 
 #[cfg(test)]

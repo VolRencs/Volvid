@@ -157,10 +157,7 @@ impl Draft {
 
     pub fn can_use_url_start(&self, target: Option<&ParsedTarget>, duration: i64) -> bool {
         target.is_some_and(|target| {
-            target.has_url_start
-                && target.url_start_at > 0
-                && duration > 0
-                && target.url_start_at < duration
+            target.url_start_at > 0 && duration > 0 && target.url_start_at < duration
         })
     }
 }
@@ -202,6 +199,8 @@ pub struct JobView {
     pub output_dir: PathBuf,
     pub mode: DownloadMode,
     pub detail: String,
+    /// Selected video height, kept so the job detail can be re-localized.
+    pub quality_height: i64,
     pub request: Option<DownloadRequest>,
     pub is_playlist: bool,
     pub total: usize,
@@ -218,6 +217,37 @@ pub struct JobView {
     pub pending_resume: bool,
     /// Instant preview fetched for the queue tile, applied late by the backend.
     pub thumbnail: Option<Arc<PreviewImage>>,
+}
+
+pub fn format_job_detail(request: &DownloadRequest, quality_height: i64, locale: Locale) -> String {
+    let s = strings(locale);
+    let mut detail = match request.profile.mode {
+        DownloadMode::Video if quality_height > 0 => format!(
+            "{} · {}p · {}",
+            s.mode_video,
+            quality_height,
+            request.profile.video_container.to_uppercase()
+        ),
+        DownloadMode::Video => format!(
+            "{} · {}",
+            s.mode_video,
+            request.profile.video_container.to_uppercase()
+        ),
+        DownloadMode::Audio => format!(
+            "{} · {}",
+            s.mode_audio,
+            request.profile.audio_format.to_uppercase()
+        ),
+        DownloadMode::Thumbnail => s.mode_thumbnail.to_owned(),
+    };
+    if let Some(fragment) = request.fragment.as_ref() {
+        let label = format_fragment_label(Some(fragment));
+        if !label.is_empty() {
+            detail.push_str("  ·  ");
+            detail.push_str(&label);
+        }
+    }
+    detail
 }
 
 impl JobView {
@@ -482,6 +512,7 @@ pub struct AppState {
 
     pub jobs: Vec<JobView>,
     pub history: Vec<HistoryItem>,
+    pub clear_history_modal: bool,
     pub toast: Option<Toast>,
     pub op_id: u64,
 }
@@ -675,9 +706,8 @@ impl AppState {
             AppEvent::Download {
                 job_id,
                 run_id,
-                mut update,
+                update,
             } => {
-                update.err_text = engine_error_text(&update.err_text, self.locale);
                 if let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id)
                     && job.run_id == run_id
                     && job.status == JobStatus::Active
@@ -813,29 +843,34 @@ impl AppState {
     }
 
     fn finish_download(&mut self, job_id: u64, run_id: u64, result: Result<(), String>) {
-        let result = result.map_err(|err| engine_error_text(&err, self.locale));
-        let failure_text = self.s().download_failed.to_owned();
         let history_item = if let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id) {
             if job.run_id != run_id {
-                None
-            } else if job.status == JobStatus::Paused && job.pending_resume {
-                job.pending_resume = false;
-                job.status = JobStatus::Queued;
-                job.elapsed = job.started_at.elapsed();
                 None
             } else if matches!(job.status, JobStatus::Paused | JobStatus::Cancelled)
                 && result.is_ok()
             {
                 // The backend finished just as the user paused/cancelled. A
-                // successful terminal result is still a completed download.
+                // successful terminal result is still a completed download,
+                // even when a resume was already requested.
+                job.pending_resume = false;
                 job.status = JobStatus::Completed;
                 job.elapsed = job.started_at.elapsed();
+                for slot in &mut job.slots {
+                    slot.speed.clear();
+                    slot.speed_bps = 0;
+                    slot.eta_secs = 0;
+                }
                 if !job.recorded {
                     job.recorded = true;
                     Some(HistoryItem::from_job(job))
                 } else {
                     None
                 }
+            } else if job.status == JobStatus::Paused && job.pending_resume {
+                job.pending_resume = false;
+                job.status = JobStatus::Queued;
+                job.elapsed = job.started_at.elapsed();
+                None
             } else if !matches!(
                 job.status,
                 JobStatus::Active | JobStatus::Completed | JobStatus::Failed
@@ -857,9 +892,6 @@ impl AppState {
                 {
                     job.error = Some(err);
                 }
-                if job.status == JobStatus::Failed && job.error.is_none() {
-                    job.error = Some(failure_text);
-                }
                 for slot in &mut job.slots {
                     slot.speed.clear();
                     slot.speed_bps = 0;
@@ -879,6 +911,40 @@ impl AppState {
             self.history.push(item);
             if self.history.len() > MAX_HISTORY_ITEMS {
                 self.history.drain(..self.history.len() - MAX_HISTORY_ITEMS);
+            }
+        }
+    }
+
+    /// Removes terminal jobs that are no longer running in the backend.
+    /// Cancelled jobs are only kept while their cleanup task is still alive.
+    pub fn discard_finished_jobs(&mut self, is_running: impl Fn(u64) -> bool) {
+        self.jobs.retain(|job| {
+            if job.status.is_pending() || is_running(job.id) {
+                return true;
+            }
+            match job.status {
+                JobStatus::Completed | JobStatus::Failed => !job.recorded,
+                JobStatus::Cancelled => false,
+                JobStatus::Active | JobStatus::Paused | JobStatus::Queued => true,
+            }
+        });
+    }
+
+    /// Drops transient text that was rendered in the previous language and
+    /// regenerates localized job details.
+    pub fn relocalize(&mut self) {
+        self.url_error = None;
+        self.range_error = None;
+        self.search_error = None;
+        self.quality_error = None;
+        self.tracks_error = None;
+        self.update_error = None;
+        self.update_install_error = None;
+        self.toast = None;
+        let locale = self.locale;
+        for job in &mut self.jobs {
+            if let Some(request) = &job.request {
+                job.detail = format_job_detail(request, job.quality_height, locale);
             }
         }
     }
@@ -920,12 +986,17 @@ impl AppState {
         }
     }
 
+    /// Selects every entry visible under the active title filter. Without a
+    /// filter this selects the whole playlist.
     pub fn select_all_playlist(&mut self) {
-        self.selected_entries = self
-            .playlist_entries()
+        self.refresh_playlist_filter();
+        let visible: Vec<usize> = self
+            .playlist_filtered
             .iter()
+            .filter_map(|index| self.playlist_entries().get(*index))
             .map(|entry| entry.index)
             .collect();
+        self.selected_entries.extend(visible);
     }
 
     pub fn clear_playlist_selection(&mut self) {
@@ -1046,6 +1117,7 @@ mod tests {
             output_dir: PathBuf::from("/tmp"),
             mode: DownloadMode::Video,
             detail: "Video · MP4".to_owned(),
+            quality_height: 0,
             request: None,
             is_playlist: false,
             total: 0,
@@ -1081,6 +1153,7 @@ mod tests {
             output_dir: PathBuf::from("/tmp"),
             mode: DownloadMode::Video,
             detail: "Video · MP4".to_owned(),
+            quality_height: 0,
             request: None,
             is_playlist: false,
             total: 0,
@@ -1158,6 +1231,94 @@ mod tests {
     }
 
     #[test]
+    fn select_all_respects_the_title_filter() {
+        let mut state = state();
+        state.playlist = Some(PlaylistInfo {
+            title: "list".to_owned(),
+            entries: vec![
+                PlaylistEntry {
+                    index: 1,
+                    title: "Cats".to_owned(),
+                    url: "https://youtu.be/one".to_owned(),
+                    duration: 10,
+                },
+                PlaylistEntry {
+                    index: 2,
+                    title: "Dogs".to_owned(),
+                    url: "https://youtu.be/two".to_owned(),
+                    duration: 20,
+                },
+            ],
+        });
+        state.playlist_filter = "cat".to_owned();
+        state.select_all_playlist();
+        assert_eq!(state.selected_entries, BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn pause_resume_race_keeps_successful_result() {
+        let mut state = state();
+        let mut job = test_job(JobStatus::Paused);
+        job.pending_resume = true;
+        state.jobs.push(job);
+        state.apply(AppEvent::DownloadFinished {
+            job_id: 7,
+            run_id: 1,
+            result: Ok(()),
+        });
+        assert_eq!(state.jobs[0].status, JobStatus::Completed);
+        assert_eq!(state.history.len(), 1);
+        assert!(state.history[0].ok);
+    }
+
+    #[test]
+    fn discard_finished_jobs_keeps_running_and_unrecorded_jobs() {
+        let mut state = state();
+        let mut completed = test_job(JobStatus::Completed);
+        completed.id = 1;
+        completed.recorded = true;
+        let mut cancelled_running = test_job(JobStatus::Cancelled);
+        cancelled_running.id = 2;
+        let mut cancelled_done = test_job(JobStatus::Cancelled);
+        cancelled_done.id = 3;
+        let mut failed_unrecorded = test_job(JobStatus::Failed);
+        failed_unrecorded.id = 4;
+        let mut active = test_job(JobStatus::Active);
+        active.id = 5;
+        state.jobs = vec![
+            completed,
+            cancelled_running,
+            cancelled_done,
+            failed_unrecorded,
+            active,
+        ];
+        state.discard_finished_jobs(|id| id == 2);
+        let ids: Vec<u64> = state.jobs.iter().map(|job| job.id).collect();
+        assert_eq!(ids, vec![2, 4, 5]);
+    }
+
+    #[test]
+    fn relocalize_clears_transient_errors_and_updates_job_detail() {
+        let mut state = state();
+        let mut job = test_job(JobStatus::Active);
+        job.request = Some(DownloadRequest {
+            profile: OutputProfile {
+                mode: DownloadMode::Audio,
+                audio_format: "mp3".to_owned(),
+                ..OutputProfile::default()
+            },
+            ..DownloadRequest::default()
+        });
+        state.jobs.push(job);
+        state.search_error = Some("old error".to_owned());
+        state.locale = Locale::Ru;
+        state.relocalize();
+        assert!(state.search_error.is_none());
+        assert!(state.jobs[0].detail.contains("Аудио"));
+        assert!(state.jobs[0].detail.contains("MP3"));
+    }
+
+    #[test]
     fn playlist_selection_toggles() {
         let mut state = state();
         state.playlist = Some(PlaylistInfo {
@@ -1179,6 +1340,7 @@ mod tests {
         });
         state.toggle_playlist_entry(1);
         assert_eq!(state.selected_entries.len(), 1);
+        state.playlist_filter_key = "\0".to_owned();
         state.select_all_playlist();
         assert_eq!(state.selected_entries.len(), 2);
         state.clear_playlist_selection();

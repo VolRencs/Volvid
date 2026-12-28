@@ -59,7 +59,9 @@ pub fn parse_clock(raw: &str) -> Result<i64, ClockError> {
     if seconds >= 60 {
         return Err(ClockError::Seconds);
     }
-    if hours > 0 && minutes >= 60 {
+    // In `hh:mm:ss` both minutes and seconds are bounded; in `mm:ss`
+    // minutes may exceed 59 for long media (for example `90:00`).
+    if numbers.len() == 3 && minutes >= 60 {
         return Err(ClockError::Minutes);
     }
     let total = hours
@@ -143,7 +145,10 @@ mod tests {
     fn parses_clock() {
         assert_eq!(parse_clock("1:30").unwrap(), 90);
         assert_eq!(parse_clock("01:02:03").unwrap(), 3723);
+        assert_eq!(parse_clock("90:00").unwrap(), 5400);
         assert!(parse_clock("1:60").is_err());
+        assert!(parse_clock("0:90:00").is_err());
+        assert!(parse_clock("1:60:00").is_err());
     }
 
     #[test]

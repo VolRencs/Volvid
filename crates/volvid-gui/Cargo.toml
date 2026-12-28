@@ -23,7 +23,6 @@ volvid-engine = { workspace = true }
 image = { workspace = true }
 jiff = { workspace = true }
 serde_json = { workspace = true }
-smallvec = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
@@ -33,9 +32,11 @@ unicode-segmentation = { workspace = true }
 # Linux builds are Wayland-only by design; X11 is not a supported target.
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui = { workspace = true, default-features = false, features = ["wayland"] }
+gpui_platform = { workspace = true, features = ["wayland"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 gpui = { workspace = true }
+gpui_platform = { workspace = true }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
