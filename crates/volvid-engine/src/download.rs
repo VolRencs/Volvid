@@ -1149,6 +1149,9 @@ mod tests {
 
     #[test]
     fn parses_ytrust_progress_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let subtitle = dir.path().join("video.en.srt");
+        let video = dir.path().join("video.mp4");
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut progress = ProgressState::default();
         let start = serde_json::json!({
@@ -1200,7 +1203,7 @@ mod tests {
             "v": 1,
             "event": "file",
             "kind": "subtitle",
-            "path": "/tmp/video.en.srt"
+            "path": subtitle.to_string_lossy()
         });
         handle_line(
             ProcessLine {
@@ -1212,15 +1215,12 @@ mod tests {
             &tx,
             &mut progress,
         );
-        assert_eq!(
-            progress.extra_files,
-            vec![PathBuf::from("/tmp/video.en.srt")]
-        );
+        assert_eq!(progress.extra_files, vec![subtitle]);
 
         let done = serde_json::json!({
             "v": 1,
             "event": "done",
-            "filepath": "/tmp/video.mp4",
+            "filepath": video.to_string_lossy(),
             "kind": "video"
         });
         handle_line(
@@ -1233,7 +1233,7 @@ mod tests {
             &tx,
             &mut progress,
         );
-        assert_eq!(progress.output_path, PathBuf::from("/tmp/video.mp4"));
+        assert_eq!(progress.output_path, video);
 
         let error = serde_json::json!({
             "v": 1,

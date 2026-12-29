@@ -995,8 +995,10 @@ mod tests {
     async fn refuses_update_metadata_without_verification_data() {
         let info = UpdateInfo {
             latest: "9.9.9".to_owned(),
-            download_url: "https://github.com/VolRencs/Volvid/releases/download/9.9.9/Volvid"
-                .to_owned(),
+            download_url: format!(
+                "https://github.com/VolRencs/Volvid/releases/download/9.9.9/{}",
+                update_asset_name()
+            ),
             sha256: None,
             size: None,
         };
